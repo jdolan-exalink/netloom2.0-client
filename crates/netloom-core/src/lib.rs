@@ -1,0 +1,26 @@
+//! Núcleo del cliente NETLoom.
+//!
+//! Todo lo que no es interfaz vive acá, sin dependencias de UI, para que se pueda
+//! testear y reutilizar en Windows, Linux y macOS:
+//!
+//! - [`api`]: cliente HTTP del plano de control (login, config, delta, estado).
+//! - [`wgconf`]: traducción *estricta* del JSON del servidor a una config WireGuard.
+//! - [`routing`]: AllowedIPs, full/split tunnel y exclusión de la LAN local.
+//! - [`profile`] y [`store`]: nodos y ajustes persistidos (sin secretos).
+//! - [`secrets`]: contraseñas y tokens en el almacén seguro del sistema.
+//! - [`tunnel`]: backends que levantan el túnel en cada sistema operativo.
+//! - [`controller`]: máquina de estados única que coordina todo en un solo hilo lógico.
+
+pub mod api;
+pub mod controller;
+pub mod error;
+pub mod paths;
+pub mod profile;
+pub mod routing;
+pub mod secret;
+pub mod secrets;
+pub mod store;
+pub mod tunnel;
+pub mod wgconf;
+
+pub use error::{Error, ErrorKind};

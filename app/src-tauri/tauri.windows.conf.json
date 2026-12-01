@@ -1,0 +1,13 @@
+{
+  "bundle": {
+    "resources": {
+      "resources/wireguard-amd64.msi": "wireguard-amd64.msi"
+    },
+    "windows": {
+      "nsis": {
+        "installMode": "perMachine",
+        "installerHooks": "./windows/hooks.nsh"
+      }
+    }
+  }
+}

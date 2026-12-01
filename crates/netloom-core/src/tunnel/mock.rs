@@ -1,0 +1,100 @@
+//! Backend simulado: tests, vista previa de la UI y desarrollo sin privilegios.
+
+use super::{TunnelBackend, TunnelStats};
+use crate::error::{Error, ErrorKind, Result};
+use crate::wgconf::TunnelConfig;
+use async_trait::async_trait;
+use std::sync::Mutex;
+use tokio::time::Instant;
+
+#[derive(Debug, Default)]
+struct State {
+    up_since: Option<Instant>,
+    conf: Option<String>,
+    up_calls: u32,
+}
+
+/// Simula WireGuard: el handshake llega `handshake_after` después de `up`.
+#[derive(Debug)]
+pub struct MockBackend {
+    state: Mutex<State>,
+    pub handshake_after: Mutex<Option<std::time::Duration>>,
+    pub fail_up: Mutex<bool>,
+    dropped: Mutex<bool>,
+}
+
+impl Default for MockBackend {
+    fn default() -> Self {
+        Self {
+            state: Mutex::default(),
+            handshake_after: Mutex::new(Some(std::time::Duration::from_secs(1))),
+            fail_up: Mutex::new(false),
+            dropped: Mutex::new(false),
+        }
+    }
+}
+
+impl MockBackend {
+    pub fn is_up(&self) -> bool {
+        self.state.lock().unwrap().up_since.is_some()
+    }
+    pub fn conf(&self) -> Option<String> {
+        self.state.lock().unwrap().conf.clone()
+    }
+    pub fn up_calls(&self) -> u32 {
+        self.state.lock().unwrap().up_calls
+    }
+    /// Simula que el servidor deja de responder después de haber conectado.
+    pub fn drop_link(&self) {
+        *self.dropped.lock().unwrap() = true;
+    }
+    /// El servidor nunca responde el handshake.
+    pub fn never_handshake(&self) {
+        *self.handshake_after.lock().unwrap() = None;
+    }
+    pub fn restore_link(&self) {
+        *self.dropped.lock().unwrap() = false;
+    }
+}
+
+#[async_trait]
+impl TunnelBackend for MockBackend {
+    async fn up(&self, cfg: &TunnelConfig) -> Result<()> {
+        if *self.fail_up.lock().unwrap() {
+            return Err(Error::new(ErrorKind::Tunnel, "fallo simulado"));
+        }
+        let mut s = self.state.lock().unwrap();
+        s.up_since = Some(Instant::now());
+        s.conf = Some(cfg.to_conf());
+        s.up_calls += 1;
+        Ok(())
+    }
+
+    async fn down(&self) -> Result<()> {
+        let mut s = self.state.lock().unwrap();
+        s.up_since = None;
+        s.conf = None;
+        Ok(())
+    }
+
+    async fn stats(&self) -> Result<Option<TunnelStats>> {
+        let s = self.state.lock().unwrap();
+        let Some(since) = s.up_since else { return Ok(None) };
+        let elapsed = since.elapsed();
+        let hs = if *self.dropped.lock().unwrap() {
+            // Sin respuesta del servidor: el último handshake envejece sin parar.
+            Some(elapsed.as_secs() + 1_000)
+        } else {
+            match *self.handshake_after.lock().unwrap() {
+                Some(after) if elapsed >= after => Some((elapsed - after).as_secs() % 120),
+                _ => None,
+            }
+        };
+        let kb = elapsed.as_secs() * 37_000;
+        Ok(Some(TunnelStats { rx_bytes: kb * 3, tx_bytes: kb, last_handshake_secs: hs }))
+    }
+
+    fn describe(&self) -> String {
+        "simulado".into()
+    }
+}

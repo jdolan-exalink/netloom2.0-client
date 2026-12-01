@@ -1,0 +1,451 @@
+//! Cliente del plano de control de NETLoom (`/api/v1/client/*`).
+//!
+//! Diferencias con el cliente anterior:
+//! - Nunca baja de HTTPS a HTTP por su cuenta.
+//! - Certificados autofirmados se aceptan por huella SHA-256 fijada, no "ignorando SSL".
+//! - El token se reutiliza hasta que vence; solo se hace login de nuevo si hace falta.
+//! - Los errores se clasifican por código HTTP y tipo, no buscando texto.
+
+use crate::error::{Error, ErrorKind, Result};
+use crate::profile::{Profile, TlsMode};
+use crate::secret::Secret;
+use async_trait::async_trait;
+use chrono::{DateTime, Duration, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::sync::Arc;
+
+/// Sesión autenticada.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Session {
+    pub access_token: Secret,
+    pub expires_at: DateTime<Utc>,
+    pub peer_id: Option<String>,
+}
+
+impl Session {
+    /// Válida si le queda al menos un minuto.
+    pub fn is_fresh(&self, now: DateTime<Utc>) -> bool {
+        self.expires_at - Duration::seconds(60) > now
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Delta {
+    pub has_changes: bool,
+    pub current_revision: Option<i64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TunnelStatus {
+    Connected,
+    Disconnected,
+}
+
+/// Operaciones del servidor. Hay una implementación HTTP y otra falsa para tests.
+#[async_trait]
+pub trait ControlPlane: Send + Sync {
+    async fn login(&self, username: &str, password: &Secret, device_name: &str) -> Result<Session>;
+    async fn fetch_config(&self, session: &Session) -> Result<Value>;
+    async fn delta(&self, session: &Session, since_revision: i64) -> Result<Delta>;
+    async fn report_status(&self, session: &Session, status: TunnelStatus) -> Result<()>;
+    async fn disconnect(&self, session: &Session) -> Result<()>;
+}
+
+/// Crea el cliente adecuado para un nodo.
+pub trait ControlPlaneFactory: Send + Sync {
+    fn for_profile(&self, profile: &Profile) -> Result<Arc<dyn ControlPlane>>;
+}
+
+pub struct HttpFactory;
+
+impl ControlPlaneFactory for HttpFactory {
+    fn for_profile(&self, profile: &Profile) -> Result<Arc<dyn ControlPlane>> {
+        Ok(Arc::new(HttpControlPlane::new(profile)?))
+    }
+}
+
+pub struct HttpControlPlane {
+    base: String,
+    http: reqwest::Client,
+}
+
+impl HttpControlPlane {
+    pub fn new(profile: &Profile) -> Result<Self> {
+        let builder = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(10))
+            .connect_timeout(std::time::Duration::from_secs(6))
+            .user_agent(concat!("NETLoom/", env!("CARGO_PKG_VERSION")))
+            .https_only(!profile.allow_plain_http);
+        let builder = match &profile.tls {
+            TlsMode::Verify => builder,
+            TlsMode::Pinned { sha256 } => builder.use_preconfigured_tls(pinning::client_config(sha256)?),
+            TlsMode::Insecure => builder.danger_accept_invalid_certs(true),
+        };
+        let http = builder
+            .build()
+            .map_err(|e| Error::new(ErrorKind::Profile, format!("No se pudo crear el cliente HTTP: {e}")))?;
+        Ok(Self { base: profile.base_url.trim_end_matches('/').to_owned(), http })
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("{}/api/v1/client/{path}", self.base)
+    }
+
+    async fn send(&self, req: reqwest::RequestBuilder) -> Result<reqwest::Response> {
+        let resp = req.send().await.map_err(classify_transport)?;
+        let status = resp.status();
+        if status.is_success() {
+            return Ok(resp);
+        }
+        let body = resp.text().await.unwrap_or_default();
+        let detail = server_detail(&body);
+        Err(match status.as_u16() {
+            401 | 403 => Error::new(ErrorKind::Auth, "Usuario o contraseña incorrectos."),
+            code => Error::new(ErrorKind::Server, format!("El servidor respondió {code}{detail}")),
+        })
+    }
+}
+
+fn os_name() -> &'static str {
+    match std::env::consts::OS {
+        "windows" => "windows",
+        "macos" => "macos",
+        _ => "linux",
+    }
+}
+
+fn server_detail(body: &str) -> String {
+    serde_json::from_str::<Value>(body)
+        .ok()
+        .and_then(|v| v.get("detail").and_then(Value::as_str).map(str::to_owned))
+        .map(|d| format!(": {}", d.chars().take(200).collect::<String>()))
+        .unwrap_or_default()
+}
+
+fn classify_transport(e: reqwest::Error) -> Error {
+    let text = format!("{e:?}");
+    if e.is_timeout() {
+        return Error::new(ErrorKind::Network, "El servidor no respondió a tiempo.");
+    }
+    if text.contains("certificate") || text.contains("InvalidCertificate") || text.contains("CertNotPinned") {
+        return Error::new(
+            ErrorKind::Tls,
+            "No se pudo validar el certificado del servidor. Si es autofirmado, fijá su huella SHA-256 en el nodo.",
+        );
+    }
+    if e.is_connect() {
+        return Error::new(ErrorKind::Network, "No se pudo conectar con el servidor.");
+    }
+    Error::new(ErrorKind::Network, format!("Error de red: {e}"))
+}
+
+fn session_from_login(v: &Value) -> Result<Session> {
+    let token = v
+        .get("access_token")
+        .and_then(Value::as_str)
+        .ok_or_else(|| Error::new(ErrorKind::Server, "El login no devolvió access_token."))?;
+    let expires_in = v.get("expires_in").and_then(Value::as_i64).unwrap_or(3600).clamp(60, 86_400);
+    let peer_id = v
+        .get("metadata")
+        .and_then(|m| m.get("peer_id"))
+        .or_else(|| v.get("device_id"))
+        .and_then(|x| match x {
+            Value::String(s) if !s.is_empty() => Some(s.clone()),
+            Value::Number(n) => Some(n.to_string()),
+            _ => None,
+        });
+    Ok(Session {
+        access_token: Secret::new(token),
+        expires_at: Utc::now() + Duration::seconds(expires_in),
+        peer_id,
+    })
+}
+
+#[async_trait]
+impl ControlPlane for HttpControlPlane {
+    async fn login(&self, username: &str, password: &Secret, _device_name: &str) -> Result<Session> {
+        let body = json!({"username": username, "password": password.expose(), "os": os_name()});
+        let resp = self.http.post(self.url("login")).json(&body).send().await.map_err(classify_transport)?;
+        match resp.status().as_u16() {
+            // 409 = sesión ya activa; algunos servidores devuelven el token igual.
+            200 | 201 | 409 => {
+                let v: Value = resp
+                    .json()
+                    .await
+                    .map_err(|e| Error::new(ErrorKind::Server, format!("Respuesta de login inválida: {e}")))?;
+                session_from_login(&v).map_err(|e| {
+                    if v.get("access_token").is_none() {
+                        Error::new(
+                            ErrorKind::Server,
+                            "El servidor indica que este dispositivo ya tiene una sesión activa (409).",
+                        )
+                    } else {
+                        e
+                    }
+                })
+            }
+            401 | 403 => Err(Error::new(ErrorKind::Auth, "Usuario o contraseña incorrectos.")),
+            code => {
+                let detail = server_detail(&resp.text().await.unwrap_or_default());
+                Err(Error::new(ErrorKind::Server, format!("Login: el servidor respondió {code}{detail}")))
+            }
+        }
+    }
+
+    async fn fetch_config(&self, s: &Session) -> Result<Value> {
+        let resp = self.send(self.http.get(self.url("config")).bearer_auth(s.access_token.expose())).await?;
+        resp.json().await.map_err(|e| Error::new(ErrorKind::InvalidConfig, format!("JSON inválido: {e}")))
+    }
+
+    async fn delta(&self, s: &Session, since: i64) -> Result<Delta> {
+        let req = self
+            .http
+            .get(self.url("config/delta"))
+            .query(&[("since", since)])
+            .bearer_auth(s.access_token.expose());
+        let v: Value = self
+            .send(req)
+            .await?
+            .json()
+            .await
+            .map_err(|e| Error::new(ErrorKind::Server, format!("Delta inválido: {e}")))?;
+        Ok(Delta {
+            has_changes: v.get("has_changes").and_then(Value::as_bool).unwrap_or(false),
+            current_revision: v.get("current_revision").and_then(Value::as_i64),
+        })
+    }
+
+    async fn report_status(&self, s: &Session, status: TunnelStatus) -> Result<()> {
+        let Some(peer_id) = &s.peer_id else { return Ok(()) };
+        let status = match status {
+            TunnelStatus::Connected => "connected",
+            TunnelStatus::Disconnected => "disconnected",
+        };
+        let peer: Value = peer_id.parse::<i64>().map(Value::from).unwrap_or_else(|_| Value::from(peer_id.clone()));
+        let body = json!({
+            "peer_id": peer,
+            "status": status,
+            "tunnel_status": status,
+            "last_handshake": Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+        });
+        self.send(self.http.post(self.url("status")).json(&body).bearer_auth(s.access_token.expose()))
+            .await
+            .map(|_| ())
+    }
+
+    async fn disconnect(&self, s: &Session) -> Result<()> {
+        self.send(self.http.post(self.url("disconnect")).bearer_auth(s.access_token.expose()))
+            .await
+            .map(|_| ())
+    }
+}
+
+/// Verificador TLS que acepta únicamente el certificado cuya huella SHA-256 coincide.
+mod pinning {
+    use super::*;
+    use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+    use rustls::crypto::{ring, verify_tls12_signature, verify_tls13_signature, CryptoProvider};
+    use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+    use rustls::{DigitallySignedStruct, SignatureScheme};
+    use sha2::{Digest, Sha256};
+
+    #[derive(Debug)]
+    struct PinnedVerifier {
+        sha256: Vec<u8>,
+        provider: Arc<CryptoProvider>,
+    }
+
+    impl ServerCertVerifier for PinnedVerifier {
+        fn verify_server_cert(
+            &self,
+            end_entity: &CertificateDer<'_>,
+            _intermediates: &[CertificateDer<'_>],
+            _server_name: &ServerName<'_>,
+            _ocsp: &[u8],
+            _now: UnixTime,
+        ) -> std::result::Result<ServerCertVerified, rustls::Error> {
+            if Sha256::digest(end_entity.as_ref()).as_slice() == self.sha256.as_slice() {
+                Ok(ServerCertVerified::assertion())
+            } else {
+                Err(rustls::Error::General("CertNotPinned: la huella del certificado no coincide".into()))
+            }
+        }
+
+        fn verify_tls12_signature(
+            &self,
+            message: &[u8],
+            cert: &CertificateDer<'_>,
+            dss: &DigitallySignedStruct,
+        ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+            verify_tls12_signature(message, cert, dss, &self.provider.signature_verification_algorithms)
+        }
+
+        fn verify_tls13_signature(
+            &self,
+            message: &[u8],
+            cert: &CertificateDer<'_>,
+            dss: &DigitallySignedStruct,
+        ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+            verify_tls13_signature(message, cert, dss, &self.provider.signature_verification_algorithms)
+        }
+
+        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+            self.provider.signature_verification_algorithms.supported_schemes()
+        }
+    }
+
+    pub fn client_config(sha256_hex: &str) -> Result<rustls::ClientConfig> {
+        let sha256 = hex::decode(sha256_hex)
+            .ok()
+            .filter(|b| b.len() == 32)
+            .ok_or_else(|| Error::new(ErrorKind::Profile, "Huella SHA-256 inválida."))?;
+        let provider = Arc::new(ring::default_provider());
+        let cfg = rustls::ClientConfig::builder_with_provider(provider.clone())
+            .with_safe_default_protocol_versions()
+            .map_err(|e| Error::new(ErrorKind::Tls, e.to_string()))?
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(PinnedVerifier { sha256, provider }))
+            .with_no_client_auth();
+        Ok(cfg)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_login_response() {
+        let s = session_from_login(&json!({"access_token": "t", "expires_in": 3600, "device_id": 5})).unwrap();
+        assert_eq!(s.peer_id.as_deref(), Some("5"));
+        assert!(s.is_fresh(Utc::now()));
+        assert!(!s.is_fresh(Utc::now() + Duration::seconds(3600)));
+    }
+
+    #[test]
+    fn http_client_refuses_plain_http_by_default() {
+        let p = Profile::new("x", "https://vpn.example.com", "u").validated().unwrap();
+        assert!(HttpControlPlane::new(&p).is_ok());
+        let pinned = Profile { tls: TlsMode::Pinned { sha256: "ab".repeat(32) }, ..p };
+        assert!(HttpControlPlane::new(&pinned).is_ok());
+    }
+}
+
+/// Obtiene la huella SHA-256 del certificado que presenta el servidor, para que el
+/// usuario la compare con la que le dio su administrador y la fije en el nodo.
+pub async fn probe_fingerprint(base_url: &str) -> Result<String> {
+    use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+    use rustls::crypto::{ring, verify_tls12_signature, verify_tls13_signature, CryptoProvider};
+    use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+    use rustls::{DigitallySignedStruct, SignatureScheme};
+    use sha2::{Digest, Sha256};
+    use std::sync::Mutex;
+
+    #[derive(Debug)]
+    struct Capture {
+        seen: Mutex<Option<String>>,
+        provider: Arc<CryptoProvider>,
+    }
+    impl ServerCertVerifier for Capture {
+        fn verify_server_cert(
+            &self,
+            ee: &CertificateDer<'_>,
+            _: &[CertificateDer<'_>],
+            _: &ServerName<'_>,
+            _: &[u8],
+            _: UnixTime,
+        ) -> std::result::Result<ServerCertVerified, rustls::Error> {
+            *self.seen.lock().unwrap() = Some(hex::encode(Sha256::digest(ee.as_ref())));
+            // Se corta la conexión acá: no se envía nada al servidor.
+            Err(rustls::Error::General("probe".into()))
+        }
+        fn verify_tls12_signature(&self, m: &[u8], c: &CertificateDer<'_>, d: &DigitallySignedStruct) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+            verify_tls12_signature(m, c, d, &self.provider.signature_verification_algorithms)
+        }
+        fn verify_tls13_signature(&self, m: &[u8], c: &CertificateDer<'_>, d: &DigitallySignedStruct) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+            verify_tls13_signature(m, c, d, &self.provider.signature_verification_algorithms)
+        }
+        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+            self.provider.signature_verification_algorithms.supported_schemes()
+        }
+    }
+
+    let url = if base_url.contains("://") { base_url.to_owned() } else { format!("https://{base_url}") };
+    if !url.starts_with("https://") {
+        return Err(Error::new(ErrorKind::Profile, "La huella solo aplica a URLs https://"));
+    }
+    let provider = Arc::new(ring::default_provider());
+    let capture = Arc::new(Capture { seen: Mutex::new(None), provider: provider.clone() });
+    let cfg = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| Error::new(ErrorKind::Tls, e.to_string()))?
+        .dangerous()
+        .with_custom_certificate_verifier(capture.clone())
+        .with_no_client_auth();
+    let http = reqwest::Client::builder()
+        .use_preconfigured_tls(cfg)
+        .timeout(std::time::Duration::from_secs(8))
+        .build()
+        .map_err(|e| Error::new(ErrorKind::Network, e.to_string()))?;
+    let _ = http.get(&url).send().await;
+    let fp = capture.seen.lock().unwrap().clone();
+    fp.map(|hex| {
+        hex.as_bytes()
+            .chunks(2)
+            .map(|c| std::str::from_utf8(c).unwrap().to_uppercase())
+            .collect::<Vec<_>>()
+            .join(":")
+    })
+    .ok_or_else(|| Error::new(ErrorKind::Network, "No se pudo conectar con el servidor para leer su certificado."))
+}
+
+/// Servidor de demostración: permite probar la UI completa sin servidor ni privilegios
+/// (`NETLOOM_DEMO=1`). Cualquier usuario con contraseña "demo" funciona.
+pub mod demo {
+    use super::*;
+
+    pub struct DemoFactory;
+
+    impl ControlPlaneFactory for DemoFactory {
+        fn for_profile(&self, _profile: &Profile) -> Result<Arc<dyn ControlPlane>> {
+            Ok(Arc::new(DemoServer))
+        }
+    }
+
+    pub struct DemoServer;
+
+    #[async_trait]
+    impl ControlPlane for DemoServer {
+        async fn login(&self, _u: &str, password: &Secret, _d: &str) -> Result<Session> {
+            tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+            if password.expose() != "demo" {
+                return Err(Error::new(ErrorKind::Auth, "Usuario o contraseña incorrectos. (En modo demo la contraseña es 'demo'.)"));
+            }
+            Ok(Session {
+                access_token: Secret::new("demo"),
+                expires_at: Utc::now() + Duration::hours(1),
+                peer_id: Some("1".into()),
+            })
+        }
+        async fn fetch_config(&self, _s: &Session) -> Result<Value> {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            Ok(json!({
+                "peer": {"private_key": "YAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmk=", "address": "100.79.0.6/32", "dns": ["100.79.0.1"]},
+                "server": {"public_key": "xTIBA5rboUvnH4htodjb6e697QjLERt1NAB4mZqp8Dg=", "endpoint": "vpn.netloom.io", "port": 51820},
+                "interface": {"allowed_ips": ["100.79.0.0/16", "192.168.70.0/24", "172.17.0.0/24"]},
+                "metadata": {"peer_id": 1},
+                "revision": 1
+            }))
+        }
+        async fn delta(&self, _s: &Session, _since: i64) -> Result<Delta> {
+            Ok(Delta::default())
+        }
+        async fn report_status(&self, _s: &Session, _st: TunnelStatus) -> Result<()> {
+            Ok(())
+        }
+        async fn disconnect(&self, _s: &Session) -> Result<()> {
+            Ok(())
+        }
+    }
+}

@@ -1,0 +1,86 @@
+// Espejo de los tipos serializados por netloom-core / src-tauri.
+
+export type ErrorKind =
+  | "auth" | "tls" | "network" | "server" | "invalid_config" | "profile"
+  | "tunnel" | "permission" | "no_handshake" | "storage" | "cancelled" | "unsupported";
+
+export type TlsMode = { mode: "verify" } | { mode: "pinned"; sha256: string } | { mode: "insecure" };
+
+export interface RoutingPolicy {
+  full_tunnel: boolean;
+  allowed_ips_override: string[];
+  lan_exclude: string[];
+  auto_lan_exclude: boolean;
+}
+
+export interface Profile {
+  id: string;
+  name: string;
+  base_url: string;
+  username: string;
+  device_name: string;
+  tls: TlsMode;
+  allow_plain_http: boolean;
+  routing: RoutingPolicy;
+  wg_port_override: number | null;
+  mtu_override: number | null;
+}
+
+export interface ProfileView extends Profile {
+  has_password: boolean;
+}
+
+export type Theme = "system" | "dark" | "light";
+
+export interface Settings {
+  auto_connect: boolean;
+  start_on_boot: boolean;
+  theme: Theme;
+  auto_reconnect: boolean;
+}
+
+export interface TunnelStats {
+  rx_bytes: number;
+  tx_bytes: number;
+  last_handshake_secs: number | null;
+}
+
+export type ConnectStep = "authenticating" | "fetching_config" | "starting_tunnel" | "waiting_handshake";
+
+export interface ConnectedInfo {
+  profile_id: string;
+  profile_name: string;
+  tunnel_ip: string | null;
+  endpoint: string;
+  since_unix: number;
+  stats: TunnelStats | null;
+  rx_rate: number;
+  tx_rate: number;
+  routes: string[];
+  full_tunnel: boolean;
+  mtu: number;
+  notes: string[];
+}
+
+export type ConnState =
+  | { state: "disconnected" }
+  | { state: "connecting"; profile_id: string; step: ConnectStep; attempt: number | null }
+  | ({ state: "connected" } & ConnectedInfo)
+  | { state: "reconnecting"; profile_id: string; attempt: number; retry_in_secs: number; reason: string }
+  | { state: "disconnecting" }
+  | { state: "failed"; kind: ErrorKind; message: string; client_public_key: string | null };
+
+export interface Snapshot {
+  profiles: ProfileView[];
+  active_id: string | null;
+  settings: Settings;
+  state: ConnState;
+  version: string;
+  platform: string;
+  demo: boolean;
+}
+
+export interface UiError {
+  kind: ErrorKind;
+  message: string;
+}

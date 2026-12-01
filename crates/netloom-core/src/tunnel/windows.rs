@@ -1,0 +1,164 @@
+//! Windows: usa WireGuard para Windows (firmado por WireGuard LLC) como servicio de túnel.
+//!
+//! A diferencia del cliente anterior, no descarga binarios en tiempo de ejecución:
+//! usa la instalación oficial o los binarios que el instalador de NETLoom deja en
+//! `Program Files\NETLoom\wireguard`. Siguiente paso previsto: embeber `wireguard-nt`.
+
+use super::{now_unix, parse_wg_dump, TunnelBackend, TunnelStats, INTERFACE};
+use crate::error::{Error, ErrorKind, Result};
+use crate::wgconf::TunnelConfig;
+use async_trait::async_trait;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+use tokio::process::Command;
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+/// Código de `sc query` cuando el servicio no existe.
+const ERROR_SERVICE_DOES_NOT_EXIST: i32 = 1060;
+
+pub struct WindowsBackend {
+    tunnel_dir: PathBuf,
+}
+
+impl WindowsBackend {
+    pub fn new(tunnel_dir: PathBuf) -> Self {
+        Self { tunnel_dir }
+    }
+
+    fn conf_path(&self) -> PathBuf {
+        self.tunnel_dir.join(format!("{INTERFACE}.conf"))
+    }
+
+    fn service_name() -> String {
+        format!("WireGuardTunnel${INTERFACE}")
+    }
+
+    fn find_tool(name: &str) -> Option<PathBuf> {
+        let mut candidates = Vec::new();
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                candidates.push(dir.join("wireguard").join(name));
+            }
+        }
+        for var in ["ProgramFiles", "ProgramW6432"] {
+            if let Some(pf) = std::env::var_os(var) {
+                candidates.push(PathBuf::from(pf).join("WireGuard").join(name));
+            }
+        }
+        candidates.into_iter().find(|p| p.is_file())
+    }
+
+    fn wireguard_exe() -> Result<PathBuf> {
+        Self::find_tool("wireguard.exe").ok_or_else(|| {
+            Error::new(
+                ErrorKind::Tunnel,
+                "No se encontró WireGuard. Reinstalá NETLoom con su instalador, que lo incluye.",
+            )
+        })
+    }
+
+    async fn run(program: &Path, args: &[&str]) -> Result<std::process::Output> {
+        let mut cmd = Command::new(program);
+        cmd.args(args).creation_flags(CREATE_NO_WINDOW).kill_on_drop(true);
+        let out = tokio::time::timeout(Duration::from_secs(30), cmd.output())
+            .await
+            .map_err(|_| Error::new(ErrorKind::Tunnel, format!("{} no respondió", program.display())))??;
+        Ok(out)
+    }
+
+    async fn service_exists() -> bool {
+        match Self::run(Path::new("sc.exe"), &["query", &Self::service_name()]).await {
+            Ok(out) => out.status.code() != Some(ERROR_SERVICE_DOES_NOT_EXIST),
+            Err(_) => false,
+        }
+    }
+
+    async fn wait_service_gone(timeout: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + timeout;
+        while tokio::time::Instant::now() < deadline {
+            if !Self::service_exists().await {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+        false
+    }
+
+    /// Carpeta del túnel accesible solo para Administradores y SYSTEM
+    /// (por defecto ProgramData deja leer y crear archivos a cualquier usuario).
+    async fn prepare_dir(&self) -> Result<()> {
+        tokio::fs::create_dir_all(&self.tunnel_dir).await?;
+        let dir = self.tunnel_dir.to_string_lossy().to_string();
+        let out = Self::run(
+            Path::new("icacls.exe"),
+            &[&dir, "/inheritance:r", "/grant:r", "*S-1-5-32-544:(OI)(CI)F", "*S-1-5-18:(OI)(CI)F"],
+        )
+        .await?;
+        if !out.status.success() {
+            return Err(Error::new(ErrorKind::Permission, "No se pudieron restringir los permisos de la carpeta del túnel."));
+        }
+        Ok(())
+    }
+}
+
+fn tool_error(what: &str, out: &std::process::Output) -> Error {
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let msg: String = stderr.lines().next().unwrap_or("").chars().take(200).collect();
+    // ERROR_ACCESS_DENIED = 5
+    let kind = if out.status.code() == Some(5) { ErrorKind::Permission } else { ErrorKind::Tunnel };
+    Error::new(kind, format!("{what} falló (código {:?}) {msg}", out.status.code()))
+}
+
+#[async_trait]
+impl TunnelBackend for WindowsBackend {
+    async fn up(&self, cfg: &TunnelConfig) -> Result<()> {
+        let wg = Self::wireguard_exe()?;
+        self.down().await?;
+        self.prepare_dir().await?;
+        let path = self.conf_path();
+        tokio::fs::write(&path, cfg.to_conf()).await?;
+        let path_s = path.to_string_lossy().to_string();
+        let out = Self::run(&wg, &["/installtunnelservice", &path_s]).await?;
+        if !out.status.success() {
+            let _ = tokio::fs::remove_file(&path).await;
+            return Err(tool_error("wireguard /installtunnelservice", &out));
+        }
+        Ok(())
+    }
+
+    async fn down(&self) -> Result<()> {
+        if Self::service_exists().await {
+            if let Ok(wg) = Self::wireguard_exe() {
+                let _ = Self::run(&wg, &["/uninstalltunnelservice", INTERFACE]).await;
+            }
+            if !Self::wait_service_gone(Duration::from_secs(8)).await {
+                // Último recurso, directo contra el Service Control Manager.
+                let svc = Self::service_name();
+                let _ = Self::run(Path::new("sc.exe"), &["stop", &svc]).await;
+                let _ = Self::wait_service_gone(Duration::from_secs(5)).await;
+                let _ = Self::run(Path::new("sc.exe"), &["delete", &svc]).await;
+                if !Self::wait_service_gone(Duration::from_secs(5)).await {
+                    return Err(Error::new(ErrorKind::Tunnel, "No se pudo detener el servicio del túnel."));
+                }
+            }
+        }
+        let _ = tokio::fs::remove_file(self.conf_path()).await;
+        Ok(())
+    }
+
+    async fn stats(&self) -> Result<Option<TunnelStats>> {
+        let Some(wg) = Self::find_tool("wg.exe") else { return Ok(None) };
+        let out = Self::run(&wg, &["show", INTERFACE, "dump"]).await?;
+        if !out.status.success() {
+            return Ok(None);
+        }
+        Ok(parse_wg_dump(&String::from_utf8_lossy(&out.stdout), now_unix()))
+    }
+
+    fn describe(&self) -> String {
+        match Self::wireguard_exe() {
+            Ok(p) => format!("WireGuard para Windows ({})", p.display()),
+            Err(_) => "WireGuard para Windows (no instalado)".into(),
+        }
+    }
+}

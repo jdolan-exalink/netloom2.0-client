@@ -1,0 +1,234 @@
+//! Tests de la máquina de estados con un servidor falso y un túnel simulado.
+//! El tiempo de tokio está pausado, así que los timeouts de 30 s corren al instante.
+
+use async_trait::async_trait;
+use netloom_core::api::{ControlPlane, ControlPlaneFactory, Delta, Session, TunnelStatus};
+use netloom_core::controller::{self, ConnState, ControllerHandle, Deps, Timing};
+use netloom_core::profile::Profile;
+use netloom_core::secret::Secret;
+use netloom_core::secrets::{MemoryStore, SecretKind, SecretStore};
+use netloom_core::store::Store;
+use netloom_core::tunnel::mock::MockBackend;
+use netloom_core::{Error, ErrorKind};
+use serde_json::{json, Value};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+const PRIV: &str = "YAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmk=";
+const SRV: &str = "xTIBA5rboUvnH4htodjb6e697QjLERt1NAB4mZqp8Dg=";
+
+#[derive(Default)]
+struct FakeServer {
+    logins: AtomicU32,
+    wrong_password: AtomicBool,
+    revision: AtomicI64,
+    allowed: Mutex<Vec<String>>,
+    statuses: Mutex<Vec<TunnelStatus>>,
+}
+
+impl FakeServer {
+    fn config(&self) -> Value {
+        json!({
+            "peer": {"private_key": PRIV, "address": "100.79.0.6/32", "dns": "1.1.1.1"},
+            "server": {"public_key": SRV, "endpoint": "vpn.example.com", "port": 51820},
+            "interface": {"allowed_ips": self.allowed.lock().unwrap().clone()},
+            "metadata": {"peer_id": 7},
+            "revision": self.revision.load(Ordering::SeqCst),
+        })
+    }
+}
+
+#[async_trait]
+impl ControlPlane for FakeServer {
+    async fn login(&self, _u: &str, p: &Secret, _d: &str) -> netloom_core::error::Result<Session> {
+        self.logins.fetch_add(1, Ordering::SeqCst);
+        if self.wrong_password.load(Ordering::SeqCst) || p.expose() != "correcta" {
+            return Err(Error::new(ErrorKind::Auth, "Usuario o contraseña incorrectos."));
+        }
+        Ok(Session {
+            access_token: Secret::new("tok"),
+            expires_at: chrono::Utc::now() + chrono::Duration::hours(1),
+            peer_id: Some("7".into()),
+        })
+    }
+    async fn fetch_config(&self, _s: &Session) -> netloom_core::error::Result<Value> {
+        Ok(self.config())
+    }
+    async fn delta(&self, _s: &Session, since: i64) -> netloom_core::error::Result<Delta> {
+        let cur = self.revision.load(Ordering::SeqCst);
+        Ok(Delta { has_changes: cur > since, current_revision: Some(cur) })
+    }
+    async fn report_status(&self, _s: &Session, st: TunnelStatus) -> netloom_core::error::Result<()> {
+        self.statuses.lock().unwrap().push(st);
+        Ok(())
+    }
+    async fn disconnect(&self, _s: &Session) -> netloom_core::error::Result<()> {
+        Ok(())
+    }
+}
+
+struct Factory(Arc<FakeServer>);
+impl ControlPlaneFactory for Factory {
+    fn for_profile(&self, _p: &Profile) -> netloom_core::error::Result<Arc<dyn ControlPlane>> {
+        Ok(self.0.clone())
+    }
+}
+
+struct Harness {
+    handle: ControllerHandle,
+    server: Arc<FakeServer>,
+    backend: Arc<MockBackend>,
+    secrets: Arc<MemoryStore>,
+    store: Arc<Mutex<Store>>,
+    _dir: tempfile::TempDir,
+}
+
+fn harness(password: &str) -> Harness {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path()).unwrap();
+    let profile = store.upsert(Profile::new("Oficina", "vpn.example.com", "ana")).unwrap();
+    let store = Arc::new(Mutex::new(store));
+    let secrets = Arc::new(MemoryStore::default());
+    secrets.set(profile.id, SecretKind::Password, &Secret::new(password)).unwrap();
+    let server = Arc::new(FakeServer::default());
+    *server.allowed.lock().unwrap() = vec!["100.79.0.0/16".into(), "192.168.70.0/24".into()];
+    let backend = Arc::new(MockBackend::default());
+    let handle = controller::spawn(Deps {
+        store: store.clone(),
+        secrets: secrets.clone(),
+        api: Arc::new(Factory(server.clone())),
+        backend: backend.clone(),
+        local_ips: Arc::new(|| vec!["192.168.70.20".parse().unwrap()]),
+        timing: Timing::default(),
+    });
+    Harness { handle, server, backend, secrets, store, _dir: dir }
+}
+
+async fn wait_for(h: &ControllerHandle, pred: impl Fn(&ConnState) -> bool, max: Duration) -> ConnState {
+    let mut rx = h.subscribe();
+    let fut = async {
+        loop {
+            {
+                let s = rx.borrow_and_update().clone();
+                if pred(&s) {
+                    return s;
+                }
+            }
+            rx.changed().await.unwrap();
+        }
+    };
+    tokio::time::timeout(max, fut).await.unwrap_or_else(|_| panic!("timeout; estado actual: {:?}", h.current()))
+}
+
+fn connected(s: &ConnState) -> bool {
+    matches!(s, ConnState::Connected(_))
+}
+
+#[tokio::test(start_paused = true)]
+async fn connects_and_excludes_local_lan() {
+    let h = harness("correcta");
+    h.handle.connect();
+    let s = wait_for(&h.handle, connected, Duration::from_secs(60)).await;
+    let ConnState::Connected(info) = s else { unreachable!() };
+    assert_eq!(info.routes, vec!["100.79.0.0/16"]);
+    assert_eq!(info.tunnel_ip.unwrap().to_string(), "100.79.0.6");
+    assert!(h.backend.is_up());
+    let conf = h.backend.conf().unwrap();
+    assert!(conf.contains("AllowedIPs = 100.79.0.0/16\n"));
+    assert_eq!(h.server.statuses.lock().unwrap().as_slice(), &[TunnelStatus::Connected]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn wrong_password_fails_without_tunnel() {
+    let h = harness("incorrecta");
+    h.handle.connect();
+    let s = wait_for(&h.handle, |s| matches!(s, ConnState::Failed { .. }), Duration::from_secs(60)).await;
+    assert!(matches!(s, ConnState::Failed { kind: ErrorKind::Auth, .. }));
+    assert!(!h.backend.is_up());
+}
+
+#[tokio::test(start_paused = true)]
+async fn no_handshake_reports_public_key_and_tears_down() {
+    let h = harness("correcta");
+    h.backend.never_handshake();
+    h.handle.connect();
+    let s = wait_for(&h.handle, |s| matches!(s, ConnState::Failed { .. }), Duration::from_secs(120)).await;
+    match s {
+        ConnState::Failed { kind, client_public_key, .. } => {
+            assert_eq!(kind, ErrorKind::NoHandshake);
+            assert_eq!(client_public_key.unwrap().len(), 44);
+        }
+        _ => unreachable!(),
+    }
+    assert!(!h.backend.is_up());
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancel_while_waiting_for_handshake() {
+    let h = harness("correcta");
+    h.backend.never_handshake();
+    h.handle.connect();
+    wait_for(
+        &h.handle,
+        |s| matches!(s, ConnState::Connecting { step: netloom_core::controller::ConnectStep::WaitingHandshake, .. }),
+        Duration::from_secs(10),
+    )
+    .await;
+    h.handle.disconnect();
+    wait_for(&h.handle, |s| matches!(s, ConnState::Disconnected), Duration::from_secs(10)).await;
+    assert!(!h.backend.is_up());
+}
+
+#[tokio::test(start_paused = true)]
+async fn reuses_token_instead_of_logging_in_every_minute() {
+    let h = harness("correcta");
+    h.handle.connect();
+    wait_for(&h.handle, connected, Duration::from_secs(60)).await;
+    // 10 minutos de sync periódico sin cambios.
+    tokio::time::sleep(Duration::from_secs(600)).await;
+    assert_eq!(h.server.logins.load(Ordering::SeqCst), 1);
+    // La sesión quedó en el almacén seguro, no en disco.
+    assert!(h.secrets.get(h.store.lock().unwrap().active().unwrap().id, SecretKind::Session).unwrap().is_some());
+}
+
+#[tokio::test(start_paused = true)]
+async fn applies_server_changes_from_delta() {
+    let h = harness("correcta");
+    h.handle.connect();
+    wait_for(&h.handle, connected, Duration::from_secs(60)).await;
+    assert_eq!(h.backend.up_calls(), 1);
+    *h.server.allowed.lock().unwrap() = vec!["100.79.0.0/16".into(), "10.50.0.0/16".into()];
+    h.server.revision.store(2, Ordering::SeqCst);
+    let s = wait_for(
+        &h.handle,
+        |s| matches!(s, ConnState::Connected(i) if i.routes.len() == 2),
+        Duration::from_secs(120),
+    )
+    .await;
+    let ConnState::Connected(info) = s else { unreachable!() };
+    assert!(info.routes.contains(&"10.50.0.0/16".to_string()));
+    assert_eq!(h.backend.up_calls(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn reconnects_when_link_drops() {
+    let h = harness("correcta");
+    h.handle.connect();
+    wait_for(&h.handle, connected, Duration::from_secs(60)).await;
+    h.backend.drop_link();
+    wait_for(&h.handle, |s| matches!(s, ConnState::Reconnecting { .. }), Duration::from_secs(60)).await;
+    h.backend.restore_link();
+    wait_for(&h.handle, connected, Duration::from_secs(120)).await;
+    assert!(h.backend.up_calls() >= 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_tears_down_tunnel() {
+    let h = harness("correcta");
+    h.handle.connect();
+    wait_for(&h.handle, connected, Duration::from_secs(60)).await;
+    h.handle.shutdown(Duration::from_secs(30)).await;
+    assert!(!h.backend.is_up());
+    assert!(h.server.statuses.lock().unwrap().contains(&TunnelStatus::Disconnected));
+}

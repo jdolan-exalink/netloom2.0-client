@@ -1,0 +1,5 @@
+target/
+node_modules/
+app/dist/
+app/dist-preview/
+app/src-tauri/gen/
