@@ -3,3 +3,6 @@ node_modules/
 app/dist/
 app/dist-preview/
 app/src-tauri/gen/
+
+# Binarios compilados (se publican como releases, no van al repo)
+releases/
