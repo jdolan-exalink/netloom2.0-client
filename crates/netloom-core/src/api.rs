@@ -7,7 +7,8 @@
 //! - Los errores se clasifican por código HTTP y tipo, no buscando texto.
 
 use crate::error::{Error, ErrorKind, Result};
-use crate::profile::{Profile, TlsMode};
+use crate::mesh::MeshPlan;
+use crate::profile::{AuthMethod, Profile, TlsMode};
 use crate::secret::Secret;
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
@@ -42,14 +43,42 @@ pub enum TunnelStatus {
     Disconnected,
 }
 
+/// Latido que se manda a `POST /status`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StatusReport {
+    pub status: TunnelStatus,
+    /// Revisión de configuración que quedó aplicada (WireGuard + rutas). NetLoom 2.0 la usa
+    /// para mostrar el equipo como sincronizado; sin esto queda "pendiente".
+    pub applied_revision: Option<i64>,
+    pub bytes_sent: Option<u64>,
+    pub bytes_received: Option<u64>,
+}
+
+impl StatusReport {
+    pub fn new(status: TunnelStatus) -> Self {
+        Self { status, applied_revision: None, bytes_sent: None, bytes_received: None }
+    }
+}
+
 /// Operaciones del servidor. Hay una implementación HTTP y otra falsa para tests.
 #[async_trait]
 pub trait ControlPlane: Send + Sync {
-    async fn login(&self, username: &str, password: &Secret, device_name: &str) -> Result<Session>;
+    async fn login(&self, username: &str, password: &Secret, auth: AuthMethod) -> Result<Session>;
     async fn fetch_config(&self, session: &Session) -> Result<Value>;
     async fn delta(&self, session: &Session, since_revision: i64) -> Result<Delta>;
-    async fn report_status(&self, session: &Session, status: TunnelStatus) -> Result<()>;
+    async fn report_status(&self, session: &Session, report: &StatusReport) -> Result<()>;
     async fn disconnect(&self, session: &Session) -> Result<()>;
+
+    // ── Mesh (NetLoom 2.0). Un servidor 1.x responde 404: se toma como "sin mesh". ──
+    async fn mesh_candidates(&self, _s: &Session, _listen_port: u16, _endpoints: &[String]) -> Result<()> {
+        Err(Error::new(ErrorKind::Unsupported, "El servidor no tiene mesh."))
+    }
+    async fn mesh_plan(&self, _s: &Session) -> Result<MeshPlan> {
+        Err(Error::new(ErrorKind::Unsupported, "El servidor no tiene mesh."))
+    }
+    async fn mesh_status(&self, _s: &Session, _direct: &[i64], _relayed: &[i64]) -> Result<()> {
+        Err(Error::new(ErrorKind::Unsupported, "El servidor no tiene mesh."))
+    }
 }
 
 /// Crea el cliente adecuado para un nodo.
@@ -75,7 +104,7 @@ impl HttpControlPlane {
         let builder = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(10))
             .connect_timeout(std::time::Duration::from_secs(6))
-            .user_agent(concat!("NETLoom/", env!("CARGO_PKG_VERSION")))
+            .user_agent(user_agent())
             .https_only(!profile.allow_plain_http);
         let builder = match &profile.tls {
             TlsMode::Verify => builder,
@@ -102,6 +131,8 @@ impl HttpControlPlane {
         let detail = server_detail(&body);
         Err(match status.as_u16() {
             401 | 403 => Error::new(ErrorKind::Auth, "Usuario o contraseña incorrectos."),
+            // Endpoint inexistente: servidor 1.x sin la función (por ejemplo, mesh).
+            404 | 405 => Error::new(ErrorKind::Unsupported, format!("El servidor no tiene esta función{detail}")),
             code => Error::new(ErrorKind::Server, format!("El servidor respondió {code}{detail}")),
         })
     }
@@ -113,6 +144,22 @@ fn os_name() -> &'static str {
         "macos" => "macos",
         _ => "linux",
     }
+}
+
+/// NetLoom 2.0 detecta el sistema operativo del equipo **solo** por el User-Agent
+/// (busca "windows", "mac os"/"darwin", "linux"). Sin esto registra el peer como "unknown".
+pub fn user_agent() -> String {
+    let os = match std::env::consts::OS {
+        "windows" => "Windows NT 10.0",
+        "macos" => "Macintosh; Mac OS X",
+        _ => "X11; Linux",
+    };
+    format!("NETLoom/{} ({os})", env!("CARGO_PKG_VERSION"))
+}
+
+fn peer_id_value(s: &Session) -> Option<Value> {
+    let id = s.peer_id.as_ref()?;
+    Some(id.parse::<i64>().map(Value::from).unwrap_or_else(|_| Value::from(id.clone())))
 }
 
 fn server_detail(body: &str) -> String {
@@ -164,12 +211,28 @@ fn session_from_login(v: &Value) -> Result<Session> {
 
 #[async_trait]
 impl ControlPlane for HttpControlPlane {
-    async fn login(&self, username: &str, password: &Secret, _device_name: &str) -> Result<Session> {
-        let body = json!({"username": username, "password": password.expose(), "os": os_name()});
+    async fn login(&self, username: &str, password: &Secret, auth: AuthMethod) -> Result<Session> {
+        let body = json!({
+            "username": username,
+            "password": password.expose(),
+            "os": os_name(),
+            "auth_method": auth.as_str(),
+        });
         let resp = self.http.post(self.url("login")).json(&body).send().await.map_err(classify_transport)?;
         match resp.status().as_u16() {
-            // 409 = sesión ya activa; algunos servidores devuelven el token igual.
-            200 | 201 | 409 => {
+            // NetLoom 2.0 responde 409 si el equipo mandó un latido hace menos de 30 s
+            // (otra sesión activa, o la nuestra recién cortada). El controlador reintenta.
+            409 => {
+                let v: Value = resp.json().await.unwrap_or(Value::Null);
+                if v.get("access_token").is_some() {
+                    return session_from_login(&v);
+                }
+                Err(Error::new(
+                    ErrorKind::SessionActive,
+                    "El servidor todavía ve una sesión activa de este usuario (en otro equipo o una conexión recién cortada).",
+                ))
+            }
+            200 | 201 => {
                 let v: Value = resp
                     .json()
                     .await
@@ -202,7 +265,7 @@ impl ControlPlane for HttpControlPlane {
         let req = self
             .http
             .get(self.url("config/delta"))
-            .query(&[("since", since)])
+            .query(&[("client_revision", since)])
             .bearer_auth(s.access_token.expose());
         let v: Value = self
             .send(req)
@@ -216,20 +279,57 @@ impl ControlPlane for HttpControlPlane {
         })
     }
 
-    async fn report_status(&self, s: &Session, status: TunnelStatus) -> Result<()> {
-        let Some(peer_id) = &s.peer_id else { return Ok(()) };
-        let status = match status {
+    async fn report_status(&self, s: &Session, r: &StatusReport) -> Result<()> {
+        let Some(peer) = peer_id_value(s) else { return Ok(()) };
+        let status = match r.status {
             TunnelStatus::Connected => "connected",
             TunnelStatus::Disconnected => "disconnected",
         };
-        let peer: Value = peer_id.parse::<i64>().map(Value::from).unwrap_or_else(|_| Value::from(peer_id.clone()));
-        let body = json!({
+        let mut body = json!({
             "peer_id": peer,
-            "status": status,
             "tunnel_status": status,
             "last_handshake": Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
         });
+        if let Some(rev) = r.applied_revision.filter(|r| *r > 0) {
+            body["applied_revision"] = rev.into();
+        }
+        if let Some(b) = r.bytes_sent {
+            body["bytes_sent"] = b.into();
+        }
+        if let Some(b) = r.bytes_received {
+            body["bytes_received"] = b.into();
+        }
         self.send(self.http.post(self.url("status")).json(&body).bearer_auth(s.access_token.expose()))
+            .await
+            .map(|_| ())
+    }
+
+    async fn mesh_candidates(&self, s: &Session, listen_port: u16, endpoints: &[String]) -> Result<()> {
+        let Some(peer) = peer_id_value(s) else { return Ok(()) };
+        let body = json!({"peer_id": peer, "listen_port": listen_port, "local_endpoints": endpoints});
+        self.send(self.http.post(self.url("mesh/candidates")).json(&body).bearer_auth(s.access_token.expose()))
+            .await
+            .map(|_| ())
+    }
+
+    async fn mesh_plan(&self, s: &Session) -> Result<MeshPlan> {
+        let Some(peer) = s.peer_id.clone() else {
+            return Err(Error::new(ErrorKind::Server, "El login no devolvió el id del equipo."));
+        };
+        let req = self.http.get(self.url("mesh")).query(&[("peer_id", peer)]).bearer_auth(s.access_token.expose());
+        let v: Value = self
+            .send(req)
+            .await?
+            .json()
+            .await
+            .map_err(|e| Error::new(ErrorKind::Server, format!("Respuesta de mesh inválida: {e}")))?;
+        MeshPlan::from_json(&v)
+    }
+
+    async fn mesh_status(&self, s: &Session, direct: &[i64], relayed: &[i64]) -> Result<()> {
+        let Some(peer) = peer_id_value(s) else { return Ok(()) };
+        let body = json!({"peer_id": peer, "direct": direct, "relayed": relayed});
+        self.send(self.http.post(self.url("mesh/status")).json(&body).bearer_auth(s.access_token.expose()))
             .await
             .map(|_| ())
     }
@@ -324,6 +424,22 @@ mod tests {
     }
 
     #[test]
+    fn user_agent_lets_the_server_detect_the_os() {
+        let ua = user_agent().to_lowercase();
+        // Las mismas pruebas que hace NetLoom 2.0 (routers/client.py::_detect_os).
+        let detected = if ua.contains("windows") {
+            "windows"
+        } else if ua.contains("darwin") || ua.contains("mac os") || ua.contains("macos") {
+            "macos"
+        } else if ua.contains("linux") {
+            "linux"
+        } else {
+            "unknown"
+        };
+        assert_eq!(detected, os_name());
+    }
+
+    #[test]
     fn http_client_refuses_plain_http_by_default() {
         let p = Profile::new("x", "https://vpn.example.com", "u").validated().unwrap();
         assert!(HttpControlPlane::new(&p).is_ok());
@@ -415,9 +531,12 @@ pub mod demo {
 
     pub struct DemoServer;
 
+    /// Par del demo que "responde" el enlace directo (el otro queda por el hub).
+    pub const DEMO_MESH_DIRECT: &str = "hJ4c8k1oQ0Q6cO2YbU6m2pM9dF4rS0aX3wZ7eT1yV5g=";
+
     #[async_trait]
     impl ControlPlane for DemoServer {
-        async fn login(&self, _u: &str, password: &Secret, _d: &str) -> Result<Session> {
+        async fn login(&self, _u: &str, password: &Secret, _a: AuthMethod) -> Result<Session> {
             tokio::time::sleep(std::time::Duration::from_millis(600)).await;
             if password.expose() != "demo" {
                 return Err(Error::new(ErrorKind::Auth, "Usuario o contraseña incorrectos. (En modo demo la contraseña es 'demo'.)"));
@@ -431,7 +550,7 @@ pub mod demo {
         async fn fetch_config(&self, _s: &Session) -> Result<Value> {
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
             Ok(json!({
-                "peer": {"private_key": "YAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmk=", "address": "100.79.0.6/32", "dns": ["100.79.0.1"]},
+                "peer": {"private_key": "YAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmk=", "address": "100.79.0.6/32", "dns": "100.79.0.1, empresa.local"},
                 "server": {"public_key": "xTIBA5rboUvnH4htodjb6e697QjLERt1NAB4mZqp8Dg=", "endpoint": "vpn.netloom.io", "port": 51820},
                 "interface": {"allowed_ips": ["100.79.0.0/16", "192.168.70.0/24", "172.17.0.0/24"]},
                 "metadata": {"peer_id": 1},
@@ -441,7 +560,21 @@ pub mod demo {
         async fn delta(&self, _s: &Session, _since: i64) -> Result<Delta> {
             Ok(Delta::default())
         }
-        async fn report_status(&self, _s: &Session, _st: TunnelStatus) -> Result<()> {
+        async fn report_status(&self, _s: &Session, _r: &StatusReport) -> Result<()> {
+            Ok(())
+        }
+        async fn mesh_candidates(&self, _s: &Session, _p: u16, _e: &[String]) -> Result<()> {
+            Ok(())
+        }
+        async fn mesh_plan(&self, _s: &Session) -> Result<MeshPlan> {
+            MeshPlan::from_json(&json!({"enabled": true, "peers": [
+                {"peer_id": 11, "name": "ana@empresa.local", "public_key": DEMO_MESH_DIRECT, "tunnel_ip": "100.79.0.11",
+                 "endpoints": ["190.2.10.4:51821", "192.168.70.21:51821"], "persistent_keepalive": 5},
+                {"peer_id": 12, "name": "deposito@empresa.local", "public_key": "Vq2bS6m0sAMRPq1o3PiI0dUHqZlOYn2cDy9bG6Lh0ks=",
+                 "tunnel_ip": "100.79.0.12", "endpoints": ["181.30.5.9:40112"], "persistent_keepalive": 5}
+            ]}))
+        }
+        async fn mesh_status(&self, _s: &Session, _d: &[i64], _r: &[i64]) -> Result<()> {
             Ok(())
         }
         async fn disconnect(&self, _s: &Session) -> Result<()> {

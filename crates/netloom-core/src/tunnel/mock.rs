@@ -2,6 +2,8 @@
 
 use super::{TunnelBackend, TunnelStats};
 use crate::error::{Error, ErrorKind, Result};
+use crate::mesh::MeshAction;
+use std::collections::HashMap;
 use crate::wgconf::TunnelConfig;
 use async_trait::async_trait;
 use std::sync::Mutex;
@@ -12,6 +14,8 @@ struct State {
     up_since: Option<Instant>,
     conf: Option<String>,
     up_calls: u32,
+    /// Peers directos del mesh: clave → (endpoint, con ruta /32).
+    mesh: HashMap<String, (String, bool)>,
 }
 
 /// Simula WireGuard: el handshake llega `handshake_after` después de `up`.
@@ -21,6 +25,9 @@ pub struct MockBackend {
     pub handshake_after: Mutex<Option<std::time::Duration>>,
     pub fail_up: Mutex<bool>,
     dropped: Mutex<bool>,
+    /// Claves de peers del mesh que "responden" el handshake (simula NAT atravesable).
+    pub mesh_reachable: Mutex<Vec<String>>,
+    pub mesh_log: Mutex<Vec<MeshAction>>,
 }
 
 impl Default for MockBackend {
@@ -30,6 +37,8 @@ impl Default for MockBackend {
             handshake_after: Mutex::new(Some(std::time::Duration::from_secs(1))),
             fail_up: Mutex::new(false),
             dropped: Mutex::new(false),
+            mesh_reachable: Mutex::default(),
+            mesh_log: Mutex::default(),
         }
     }
 }
@@ -52,6 +61,10 @@ impl MockBackend {
     pub fn never_handshake(&self) {
         *self.handshake_after.lock().unwrap() = None;
     }
+    /// Peers directos presentes y si tienen la ruta /32 (tráfico directo).
+    pub fn mesh_peers(&self) -> HashMap<String, (String, bool)> {
+        self.state.lock().unwrap().mesh.clone()
+    }
     pub fn restore_link(&self) {
         *self.dropped.lock().unwrap() = false;
     }
@@ -67,6 +80,7 @@ impl TunnelBackend for MockBackend {
         s.up_since = Some(Instant::now());
         s.conf = Some(cfg.to_conf());
         s.up_calls += 1;
+        s.mesh.clear();
         Ok(())
     }
 
@@ -74,6 +88,36 @@ impl TunnelBackend for MockBackend {
         let mut s = self.state.lock().unwrap();
         s.up_since = None;
         s.conf = None;
+        s.mesh.clear();
+        Ok(())
+    }
+
+    async fn peer_handshakes(&self) -> Result<HashMap<String, u64>> {
+        let s = self.state.lock().unwrap();
+        let reachable = self.mesh_reachable.lock().unwrap();
+        let now = super::now_unix();
+        Ok(s.mesh.keys().map(|k| (k.clone(), if reachable.contains(k) { now } else { 0 })).collect())
+    }
+
+    async fn apply_mesh(&self, action: &MeshAction) -> Result<()> {
+        let mut s = self.state.lock().unwrap();
+        if s.up_since.is_none() {
+            return Err(Error::new(ErrorKind::Tunnel, "túnel abajo"));
+        }
+        match action {
+            MeshAction::Probe { public_key, endpoint, .. } => {
+                s.mesh.insert(public_key.clone(), (endpoint.to_string(), false));
+            }
+            MeshAction::Route { public_key, .. } => {
+                if let Some(e) = s.mesh.get_mut(public_key) {
+                    e.1 = true;
+                }
+            }
+            MeshAction::Remove { public_key } => {
+                s.mesh.remove(public_key);
+            }
+        }
+        self.mesh_log.lock().unwrap().push(action.clone());
         Ok(())
     }
 

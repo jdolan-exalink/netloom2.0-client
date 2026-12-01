@@ -26,6 +26,8 @@ pub enum ErrorKind {
     NoHandshake,
     /// Error de almacenamiento local o del almacén de secretos.
     Storage,
+    /// El servidor todavía ve una sesión activa de este usuario (HTTP 409 en el login).
+    SessionActive,
     /// Operación cancelada por el usuario.
     Cancelled,
     /// Funcionalidad todavía no disponible en esta plataforma.

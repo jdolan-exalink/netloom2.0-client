@@ -48,6 +48,7 @@ export const errorCopy: Record<ErrorKind, { title: string; hint: string }> = {
   permission: { title: "Faltan permisos", hint: "Abrí NETLoom como administrador." },
   no_handshake: { title: "El servidor no responde", hint: "Tu equipo no está dado de alta o el puerto UDP está bloqueado." },
   storage: { title: "Error de almacenamiento", hint: "No se pudo leer o guardar la configuración local." },
+  session_active: { title: "Sesión abierta en otro equipo", hint: "Desconectá la VPN en el otro equipo y probá de nuevo." },
   cancelled: { title: "Conexión cancelada", hint: "" },
   unsupported: { title: "No disponible todavía", hint: "Esta función llega en una próxima versión." },
 };

@@ -273,7 +273,10 @@ pub fn run() {
     let secrets: Arc<dyn SecretStore> = if demo { Arc::new(MemoryStore::default()) } else { Arc::new(KeyringStore) };
     let api: Arc<dyn ControlPlaneFactory> = if demo { Arc::new(api::demo::DemoFactory) } else { Arc::new(HttpFactory) };
     let backend: Arc<dyn TunnelBackend> = if demo {
-        Arc::new(MockBackend::default())
+        let mock = MockBackend::default();
+        // En el demo, un equipo del mesh "responde" el enlace directo y el otro queda por el hub.
+        mock.mesh_reachable.lock().unwrap().push(api::demo::DEMO_MESH_DIRECT.into());
+        Arc::new(mock)
     } else {
         Arc::from(tunnel::platform_backend(paths.tunnel_dir.clone()))
     };

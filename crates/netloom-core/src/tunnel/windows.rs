@@ -4,7 +4,10 @@
 //! usa la instalación oficial o los binarios que el instalador de NETLoom deja en
 //! `Program Files\NETLoom\wireguard`. Siguiente paso previsto: embeber `wireguard-nt`.
 
-use super::{now_unix, parse_wg_dump, TunnelBackend, TunnelStats, INTERFACE};
+use super::{now_unix, parse_dump_peers, parse_wg_dump, wg_set_args, TunnelBackend, TunnelStats, INTERFACE};
+use crate::mesh::MeshAction;
+use std::collections::HashMap;
+use std::sync::Mutex;
 use crate::error::{Error, ErrorKind, Result};
 use crate::wgconf::TunnelConfig;
 use async_trait::async_trait;
@@ -18,11 +21,22 @@ const ERROR_SERVICE_DOES_NOT_EXIST: i32 = 1060;
 
 pub struct WindowsBackend {
     tunnel_dir: PathBuf,
+    /// Clave pública del hub, para distinguirlo de los peers del mesh en `wg show`.
+    hub_key: Mutex<Option<String>>,
 }
 
 impl WindowsBackend {
     pub fn new(tunnel_dir: PathBuf) -> Self {
-        Self { tunnel_dir }
+        Self { tunnel_dir, hub_key: Mutex::new(None) }
+    }
+
+    async fn dump(&self) -> Result<Option<String>> {
+        let Some(wg) = Self::find_tool("wg.exe") else { return Ok(None) };
+        let out = Self::run(&wg, &["show", INTERFACE, "dump"]).await?;
+        if !out.status.success() {
+            return Ok(None);
+        }
+        Ok(Some(String::from_utf8_lossy(&out.stdout).into_owned()))
     }
 
     fn conf_path(&self) -> PathBuf {
@@ -123,6 +137,7 @@ impl TunnelBackend for WindowsBackend {
             let _ = tokio::fs::remove_file(&path).await;
             return Err(tool_error("wireguard /installtunnelservice", &out));
         }
+        *self.hub_key.lock().unwrap() = Some(cfg.server_public_key.as_str().to_owned());
         Ok(())
     }
 
@@ -143,16 +158,33 @@ impl TunnelBackend for WindowsBackend {
             }
         }
         let _ = tokio::fs::remove_file(self.conf_path()).await;
+        *self.hub_key.lock().unwrap() = None;
         Ok(())
     }
 
     async fn stats(&self) -> Result<Option<TunnelStats>> {
-        let Some(wg) = Self::find_tool("wg.exe") else { return Ok(None) };
-        let out = Self::run(&wg, &["show", INTERFACE, "dump"]).await?;
+        let Some(dump) = self.dump().await? else { return Ok(None) };
+        let hub = self.hub_key.lock().unwrap().clone();
+        Ok(parse_wg_dump(&dump, now_unix(), hub.as_deref()))
+    }
+
+    async fn peer_handshakes(&self) -> Result<HashMap<String, u64>> {
+        let dump = self.dump().await?.unwrap_or_default();
+        Ok(parse_dump_peers(&dump).into_iter().map(|p| (p.public_key, p.latest_handshake)).collect())
+    }
+
+    /// `wg.exe set` sobre el túnel de WireGuard para Windows (habla con el servicio por su
+    /// named pipe, que solo admite Administradores y SYSTEM, igual que la app).
+    async fn apply_mesh(&self, action: &MeshAction) -> Result<()> {
+        let wg = Self::find_tool("wg.exe")
+            .ok_or_else(|| Error::new(ErrorKind::Tunnel, "No se encontró wg.exe de WireGuard."))?;
+        let args = wg_set_args(INTERFACE, action);
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let out = Self::run(&wg, &refs).await?;
         if !out.status.success() {
-            return Ok(None);
+            return Err(tool_error("wg set", &out));
         }
-        Ok(parse_wg_dump(&String::from_utf8_lossy(&out.stdout), now_unix()))
+        Ok(())
     }
 
     fn describe(&self) -> String {

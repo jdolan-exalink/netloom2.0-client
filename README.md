@@ -1,41 +1,58 @@
-# NETLoom VPN: cliente en Rust (ejemplo, etapa 1)
+# NETLoom 2.0: cliente de escritorio
 
-Reescritura del cliente NETLoom con el núcleo en Rust y una interfaz nueva en
-[Tauri 2](https://tauri.app) + React. La etapa 1 apunta a **Windows**. El núcleo ya
-compila en Linux y macOS, y la etapa 2 suma el backend de túnel y el instalador para
-esos sistemas.
+Cliente para servidores **NetLoom 2.0** (también funciona con 1.x). Parte del cliente
+Rust/Tauri `netloom-rs/` (misma UI «Nórdico» minimalista y mismo núcleo) y suma lo nuevo
+del servidor 2.0: API solo por HTTPS 7772, login con Active Directory, revisiones
+confirmadas, DNS y **mesh** (enlaces WireGuard directos entre equipos).
 
 ```
-netloom-rs/
+netloom2-client/
 ├── crates/netloom-core/   Núcleo sin UI (toda la lógica, con tests)
-│   ├── api.rs             Cliente del servidor: login, config, delta, estado, huella TLS
-│   ├── wgconf.rs          JSON del servidor → config WireGuard validada
+│   ├── api.rs             Login (auth_method), config, delta, latido, mesh, huella TLS
+│   ├── mesh.rs            Máquina de estados del mesh (lógica pura, con tests)
+│   ├── wgconf.rs          JSON del servidor → config WireGuard validada (DNS, ListenPort)
 │   ├── routing.rs         Túnel completo/parcial, override y exclusión de LAN
-│   ├── controller.rs      Máquina de estados (un solo actor, sin carreras)
+│   ├── controller.rs      Actor único: conexión, latido cada 10 s, sync, mesh
 │   ├── profile.rs/store.rs  Nodos y ajustes (JSON atómico, sin secretos)
 │   ├── secrets.rs         Contraseña y token en el almacén seguro del sistema
-│   └── tunnel/            Backends: windows.rs, unix.rs (etapa 2), mock.rs
-└── app/                   Aplicación de escritorio
-    ├── src-tauri/         Comandos, bandeja del sistema, logs, inicio con Windows
-    └── src/               UI React + Tailwind (estética «Nórdico»: claro con cobalto, y modo oscuro)
+│   └── tunnel/            Backends: windows.rs, unix.rs, mock.rs (+ `wg set` para el mesh)
+└── app/                   Aplicación de escritorio (Tauri 2 + React)
 ```
 
-## Qué corrige respecto del cliente Python
+## Qué cambia para NetLoom 2.0
 
-| Problema en el cliente actual | Cómo lo resuelve este cliente |
+| Servidor 2.0 | Cliente |
 | --- | --- |
-| La clave privada se escribía en `netloom.log` | Las claves y contraseñas son tipos `Secret`/`WgKey`, que se imprimen como `***` (hay test) |
-| El MSI de WireGuard se bajaba sin verificar TLS y se ejecutaba como SYSTEM | No descarga nada al ejecutarse: el instalador trae el MSI oficial de WireGuard, con la firma verificada al empaquetar, y lo instala en silencio si falta |
-| Si fallaba HTTPS, el login pasaba a HTTP solo | Nunca baja de HTTPS por su cuenta. `http://` exige activar una opción explícita |
-| «Ignorar SSL» para certificados propios | Huella SHA-256 fijada por nodo, con botón para leerla del servidor |
-| `PostUp`/`PreUp` del servidor y saltos de línea iban al `.conf` | Cada campo se valida por tipo. Los hooks se ignoran con aviso (hay tests) |
-| Contraseña en base64 fuera de Windows. Token y config en SQLite plano | Credential Manager, Keychain o keyutils vía `keyring` |
-| `.conf` legible por cualquier usuario local | Carpeta del túnel solo para Administradores y SYSTEM (ACL). En Unix, 0700/0600 |
-| Login completo cada 60 s | Reutiliza el token hasta que vence. Solo hace login ante un 401 (hay test) |
-| Widgets de Qt tocados desde hilos secundarios, estado sin locks | Un único actor dueño del estado. La UI solo manda comandos y escucha eventos |
-| «Reconnecting...» que no reconectaba | Watchdog de handshake con reconexión real y backoff (hay test) |
-| Errores detectados buscando texto («401», «Acceso denegado») | `ErrorKind` tipado → mensajes accionables en la UI |
-| Datos junto al .exe | `%APPDATA%`/`%LOCALAPPDATA%`. El túnel en `ProgramData\NETLoom\tunnel` |
+| API de clientes solo en `https://servidor:7772` con certificado autofirmado | Si el nodo no indica puerto se usa 7772. Huella SHA-256 fijada (botón para leerla). Nunca baja a HTTP solo |
+| Login con AD (`DOMINIO\usuario`) y `auth_method` | Selector «Automático / Dominio (AD) / Local» en el nodo |
+| Detecta el SO por el User-Agent | `NETLoom/2.0.0 (Windows NT 10.0)`, `(X11; Linux)`, `(Macintosh; Mac OS X)` |
+| 409 si hubo un latido hace menos de 30 s | Reintenta el login 3 veces cada 15 s; si sigue, avisa «sesión abierta en otro equipo» |
+| Revisiones por equipo: `config/delta?client_revision=N` y `applied_revision` en `/status` | Guarda la revisión solo después de aplicar (túnel + rutas + handshake) y la confirma en cada latido |
+| `dns` (IPs y dominios) por equipo o global | `DNS = ip, ip, dominio` en el túnel; también acepta `dns_domains` / `vpn_domain` si el servidor los manda. Se muestra en el pie |
+| Mesh: `/mesh/candidates`, `GET /mesh`, `/mesh/status` | Puerto UDP fijo (51821, configurable). Cada 10 s: candidatos → pares autorizados → prueba directa → reporte. Ver abajo |
+
+### Cómo funciona el mesh en el cliente
+
+1. El túnel usa un `ListenPort` fijo. El hub ve ese puerto detrás del NAT y se lo pasa a
+   los otros equipos como primer candidato (hace de STUN). El cliente suma sus IPs de LAN.
+2. Por cada par autorizado agrega un peer WireGuard **sin AllowedIPs** apuntando al primer
+   endpoint. El tráfico sigue por el hub mientras el keepalive intenta el handshake.
+3. Con handshake, le asigna `ip_del_par/32`: WireGuard prefiere la ruta más específica y el
+   tráfico con ese equipo pasa a ir directo.
+4. Sin handshake en 20 s prueba el siguiente endpoint. Si ninguno responde, quita el peer
+   (vuelve el hub) y reintenta en 60 s. Si un enlace directo se cae, vuelve al hub mientras prueba de nuevo.
+5. Los peers se manejan con `wg set` sobre la interfaz ya levantada (Windows: `wg.exe` de
+   WireGuard para Windows; Linux: `wg`). Contra un servidor 1.x (404) el mesh queda apagado.
+
+La UI muestra debajo del interruptor cada equipo como **Directo**, **Probando** o **Por servidor**.
+
+## Seguridad (heredado del cliente Rust)
+
+- Claves y contraseñas son tipos `Secret`/`WgKey`, que nunca se imprimen (hay tests).
+- No descarga nada al ejecutarse: el instalador trae el MSI oficial de WireGuard verificado.
+- Nunca pasa de HTTPS a HTTP por su cuenta. `http://` exige activar una opción explícita.
+- Todo lo que manda el servidor se valida por tipo antes de llegar al `.conf` o a `wg set`
+  (los hooks `PostUp` se ignoran; endpoints del mesh como `SocketAddr`, claves como base64 de 32 bytes).
 
 ## Probarlo
 
@@ -43,7 +60,7 @@ Requisitos: Rust 1.80+, Node 20+, y en Windows [WebView2](https://developer.micr
 (viene con Windows 11) y [WireGuard para Windows](https://www.wireguard.com/install/).
 
 ```powershell
-cd netloom-rs/app
+cd netloom2-client/app
 npm install
 
 # Modo demo: servidor y túnel simulados, sin admin ni servidor real.
@@ -83,12 +100,23 @@ Solo la UI, en el navegador, con el núcleo simulado en TypeScript: `npm run dev
 3. Instaladores: `.deb`/AppImage y `.dmg` firmado. Ya están en `tauri.conf.json`.
 4. Kill switch opcional en túnel completo (WFP en Windows, nftables en Linux, pf en macOS).
 
-## Preguntas abiertas para el servidor
+## Pendientes del lado del servidor (NetLoom 2.0)
 
-- ¿Existe un endpoint para renovar con `refresh_token`? Hoy el cliente reutiliza el
-  `access_token` hasta `expires_in` y después vuelve a hacer login.
-- El campo de estado: la documentación dice `status` y el cliente Python mandaba
-  `tunnel_status`. Por compatibilidad se envían los dos.
+- `/disconnect` limpia `last_config_downloaded_at` en vez de `last_seen_at`: reconectar
+  antes de 30 s da 409. El cliente lo absorbe reintentando, pero conviene arreglarlo.
+- El login devuelve `refresh_token` pero no hay endpoint de refresh para clientes: el
+  cliente vuelve a hacer login con la contraseña guardada cuando vence el token (1 h).
+- `vpn_domain` no se manda en `/config`: sin eso no hay DNS split por dominio.
+- `CLIENT_API.md` está desactualizado (`device_id` → `peer_id`, falta `applied_revision`,
+  mesh y `auth_method`) y tiene una contraseña real en los ejemplos.
+- Cada latido escribe una fila de auditoría (`client.status_report`): con latidos cada 10 s
+  son ~8.600 filas por equipo y por día.
+
+## Por probar en equipos reales
+
+- `wg.exe set` sobre el túnel de WireGuard para Windows para agregar/quitar peers del mesh.
+- Mesh entre dos equipos detrás de NAT distintos y en la misma LAN.
+- Login AD contra el servidor de Juan.
 
 ## Estética «Nórdico»
 

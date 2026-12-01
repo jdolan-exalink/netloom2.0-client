@@ -2,7 +2,10 @@
 //! Requiere privilegios de root; el plan es mover esto a un servicio privilegiado
 //! pequeño (systemd / launchd) y que la UI corra como usuario normal.
 
-use super::{now_unix, parse_wg_dump, TunnelBackend, TunnelStats, INTERFACE};
+use super::{now_unix, parse_dump_peers, parse_wg_dump, wg_set_args, TunnelBackend, TunnelStats, INTERFACE};
+use crate::mesh::MeshAction;
+use std::collections::HashMap;
+use std::sync::Mutex;
 use crate::error::{Error, ErrorKind, Result};
 use crate::wgconf::TunnelConfig;
 use async_trait::async_trait;
@@ -13,11 +16,20 @@ use tokio::process::Command;
 
 pub struct WgQuickBackend {
     tunnel_dir: PathBuf,
+    hub_key: Mutex<Option<String>>,
 }
 
 impl WgQuickBackend {
     pub fn new(tunnel_dir: PathBuf) -> Self {
-        Self { tunnel_dir }
+        Self { tunnel_dir, hub_key: Mutex::new(None) }
+    }
+
+    async fn dump(&self) -> Option<String> {
+        let iface = self.real_interface();
+        match Self::run("wg", &["show", &iface, "dump"]).await {
+            Ok(o) if o.status.success() => Some(String::from_utf8_lossy(&o.stdout).into_owned()),
+            _ => None,
+        }
     }
 
     fn conf_path(&self) -> PathBuf {
@@ -78,6 +90,7 @@ impl TunnelBackend for WgQuickBackend {
             };
             return Err(Error::new(kind, format!("wg-quick up falló: {}", err.lines().last().unwrap_or(""))));
         }
+        *self.hub_key.lock().unwrap() = Some(cfg.server_public_key.as_str().to_owned());
         Ok(())
     }
 
@@ -88,16 +101,30 @@ impl TunnelBackend for WgQuickBackend {
             let _ = Self::run("wg-quick", &["down", &p]).await;
             let _ = std::fs::remove_file(&path);
         }
+        *self.hub_key.lock().unwrap() = None;
         Ok(())
     }
 
     async fn stats(&self) -> Result<Option<TunnelStats>> {
-        let iface = self.real_interface();
-        let out = match Self::run("wg", &["show", &iface, "dump"]).await {
-            Ok(o) if o.status.success() => o,
-            _ => return Ok(None),
-        };
-        Ok(parse_wg_dump(&String::from_utf8_lossy(&out.stdout), now_unix()))
+        let Some(dump) = self.dump().await else { return Ok(None) };
+        let hub = self.hub_key.lock().unwrap().clone();
+        Ok(parse_wg_dump(&dump, now_unix(), hub.as_deref()))
+    }
+
+    async fn peer_handshakes(&self) -> Result<HashMap<String, u64>> {
+        let dump = self.dump().await.unwrap_or_default();
+        Ok(parse_dump_peers(&dump).into_iter().map(|p| (p.public_key, p.latest_handshake)).collect())
+    }
+
+    async fn apply_mesh(&self, action: &MeshAction) -> Result<()> {
+        let args = wg_set_args(&self.real_interface(), action);
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let out = Self::run("wg", &refs).await?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr);
+            return Err(Error::new(ErrorKind::Tunnel, format!("wg set falló: {}", err.lines().last().unwrap_or(""))));
+        }
+        Ok(())
     }
 
     fn describe(&self) -> String {

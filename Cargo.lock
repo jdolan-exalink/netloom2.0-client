@@ -2323,7 +2323,7 @@ dependencies = [
 
 [[package]]
 name = "netloom-app"
-version = "0.1.1"
+version = "2.0.0"
 dependencies = [
  "netloom-core",
  "serde",
@@ -2340,7 +2340,7 @@ dependencies = [
 
 [[package]]
 name = "netloom-core"
-version = "0.1.1"
+version = "2.0.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",

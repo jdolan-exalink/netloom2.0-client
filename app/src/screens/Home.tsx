@@ -3,7 +3,7 @@ import { useEffect, useRef, useState } from "react";
 import { Button, LogoMark, PasswordInput, TextInput, cx } from "../components/ui";
 import { useApp } from "../lib/app";
 import { bytes, clock, errorCopy, hostOf, stepLabel } from "../lib/format";
-import type { ConnState } from "../lib/types";
+import type { ConnState, LinkMode, MeshInfo } from "../lib/types";
 
 function useNow() {
   const [now, setNow] = useState(() => Date.now() / 1000);
@@ -227,6 +227,53 @@ function Online() {
         {title}
       </p>
       <p className="mt-0.5 font-mono text-[13px] tabular-nums text-slate-500 dark:text-slate-400">{sub}</p>
+      {state.state === "connected" && <Mesh mesh={state.mesh} />}
+    </div>
+  );
+}
+
+const linkCopy: Record<LinkMode, { label: string; dot: string; text: string }> = {
+  direct: { label: "Directo", dot: "bg-emerald-500", text: "text-emerald-700 dark:text-emerald-300" },
+  trying: { label: "Probando", dot: "bg-amber-400 animate-pulse", text: "text-amber-700 dark:text-amber-300" },
+  relayed: { label: "Por servidor", dot: "bg-slate-400", text: "text-slate-500 dark:text-slate-400" },
+};
+
+/** Enlaces directos del mesh (NetLoom 2.0). Solo aparece si el servidor tiene el mesh activo. */
+function Mesh({ mesh }: { mesh: MeshInfo }) {
+  if (mesh.disabled_locally || !mesh.server_enabled) return null;
+  const direct = mesh.links.filter((l) => l.mode === "direct").length;
+  const shown = mesh.links.slice(0, 4);
+  return (
+    <div className="mt-6 w-full max-w-[300px] animate-fade-up">
+      <p className="mb-1.5 flex items-center justify-between px-1 text-[11px] font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
+        <span>Mesh</span>
+        <span className="normal-case tracking-normal">
+          {mesh.links.length === 0 ? "sin equipos en línea" : `${direct} de ${mesh.links.length} directos`}
+        </span>
+      </p>
+      {shown.length > 0 && (
+        <ul className="rounded-2xl bg-white px-3 py-1 shadow-[0_1px_3px_rgba(15,27,51,0.08)] dark:bg-slate-900/70 dark:shadow-none dark:ring-1 dark:ring-white/[.06]">
+          {shown.map((l) => {
+            const c = linkCopy[l.mode];
+            return (
+              <li
+                key={l.peer_id}
+                className="flex items-center justify-between gap-3 border-b border-slate-100 py-2 last:border-0 dark:border-white/[.05]"
+                title={`${l.tunnel_ip}${l.endpoint ? ` · ${l.endpoint}` : ""}`}
+              >
+                <span className="flex min-w-0 items-center gap-2">
+                  <span className={cx("h-2 w-2 shrink-0 rounded-full", c.dot)} />
+                  <span className="truncate text-[13px] text-slate-800 dark:text-slate-100">{l.name}</span>
+                </span>
+                <span className={cx("shrink-0 text-[11px] font-semibold", c.text)}>{c.label}</span>
+              </li>
+            );
+          })}
+          {mesh.links.length > shown.length && (
+            <li className="py-1.5 text-center text-[11px] text-slate-500">y {mesh.links.length - shown.length} más</li>
+          )}
+        </ul>
+      )}
     </div>
   );
 }
@@ -242,6 +289,7 @@ function Footer() {
     <div className="rounded-2xl bg-white px-4 py-1 shadow-[0_1px_3px_rgba(15,27,51,0.08)] dark:bg-slate-900/70 dark:shadow-none dark:ring-1 dark:ring-white/[.06]">
       <Line label="Salida" value={exit} title={c ? `${c.full_tunnel ? "Todo el tráfico" : `${c.routes.length} redes`} · MTU ${c.mtu}\n${c.routes.join("\n")}` : undefined} />
       <Line label="IP asignada" value={c?.tunnel_ip ?? "—"} />
+      {c && c.dns.length > 0 && <Line label="DNS" value={c.dns.join(", ")} title={c.dns.join("\n")} />}
       <div className="flex items-center justify-between py-2.5">
         <span className="text-[12px] text-slate-500 dark:text-slate-400">Tráfico</span>
         <span className="flex items-center gap-3 font-mono text-[13px] tabular-nums" title={c ? `Total: ↓ ${bytes(c.stats?.rx_bytes)}  ↑ ${bytes(c.stats?.tx_bytes)}` : undefined}>

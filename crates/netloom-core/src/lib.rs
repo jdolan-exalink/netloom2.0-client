@@ -9,11 +9,13 @@
 //! - [`profile`] y [`store`]: nodos y ajustes persistidos (sin secretos).
 //! - [`secrets`]: contraseñas y tokens en el almacén seguro del sistema.
 //! - [`tunnel`]: backends que levantan el túnel en cada sistema operativo.
+//! - [`mesh`]: enlaces directos entre equipos (NetLoom 2.0) con el hub como respaldo.
 //! - [`controller`]: máquina de estados única que coordina todo en un solo hilo lógico.
 
 pub mod api;
 pub mod controller;
 pub mod error;
+pub mod mesh;
 pub mod paths;
 pub mod profile;
 pub mod routing;

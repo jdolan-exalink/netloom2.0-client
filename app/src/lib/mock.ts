@@ -2,7 +2,7 @@
 // máquina de estados (autenticación → config → túnel → handshake) con tiempos reales.
 
 import type { Backend } from "./backend";
-import type { ConnState, Profile, ProfileView, Settings, Snapshot } from "./types";
+import type { ConnState, MeshLinkView, Profile, ProfileView, Settings, Snapshot } from "./types";
 
 const uuid = () =>
   "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, (c) => {
@@ -11,23 +11,24 @@ const uuid = () =>
   });
 
 const baseRouting = { full_tunnel: false, allowed_ips_override: [], lan_exclude: [], auto_lan_exclude: true };
+const v2 = { auth_method: "auto" as const, mesh: true, mesh_listen_port: 51821 };
 
 function seed(): ProfileView[] {
   return [
     {
       id: uuid(), name: "Oficina Central", base_url: "https://vpn.netloom.io:7772", username: "ana",
       device_name: "NB-ANA", tls: { mode: "verify" }, allow_plain_http: false, routing: { ...baseRouting },
-      wg_port_override: null, mtu_override: null, has_password: true,
+      wg_port_override: null, mtu_override: null, has_password: true, ...v2,
     },
     {
       id: uuid(), name: "Planta Rosario", base_url: "https://rosario.netloom.io:7772", username: "ana",
       device_name: "NB-ANA", tls: { mode: "pinned", sha256: "d57ab58e36aa023c805d12726836c7141ca1d7076b2a1f0e9c3d4b5a69788796" },
-      allow_plain_http: false, routing: { ...baseRouting }, wg_port_override: null, mtu_override: null, has_password: true,
+      allow_plain_http: false, routing: { ...baseRouting }, wg_port_override: null, mtu_override: null, has_password: true, ...v2,
     },
     {
       id: uuid(), name: "Laboratorio (sin clave)", base_url: "https://lab.netloom.io:7772", username: "ana",
       device_name: "NB-ANA", tls: { mode: "verify" }, allow_plain_http: false, routing: { ...baseRouting, full_tunnel: true },
-      wg_port_override: null, mtu_override: null, has_password: false,
+      wg_port_override: null, mtu_override: null, has_password: false, ...v2,
     },
   ];
 }
@@ -43,7 +44,7 @@ export function mockBackend(): Backend {
   let run = 0;
   let statsTimer: number | undefined;
   const listeners = new Set<(s: ConnState) => void>();
-  const logs: string[] = [`${ts()}  INFO [app] NETLoom 0.1.1 (vista previa en navegador)`];
+  const logs: string[] = [`${ts()}  INFO [app] NETLoom 2.0.0 (vista previa en navegador)`];
 
   const log = (lvl: string, msg: string) => logs.push(`${ts()}  ${lvl} ${msg}`);
   const set = (s: ConnState) => {
@@ -81,7 +82,17 @@ export function mockBackend(): Backend {
     const notes = p.routing.full_tunnel ? [] : ["192.168.70.0/24 contiene una IP local: se excluye para no cortar la LAN."];
     let rx = 18_000, tx = 6_000;
     let rxRate = 0, txRate = 0;
+    const links: MeshLinkView[] = [
+      { peer_id: 11, name: "ana@empresa.local", tunnel_ip: "100.79.0.11", mode: "trying", endpoint: "190.2.10.4:51821" },
+      { peer_id: 12, name: "deposito@empresa.local", tunnel_ip: "100.79.0.12", mode: "trying", endpoint: "181.30.5.9:40112" },
+      { peer_id: 13, name: "juan@empresa.local", tunnel_ip: "100.79.0.13", mode: "trying", endpoint: "192.168.70.31:51821" },
+    ];
+    let ticks = 0;
     const tick = () => {
+      ticks++;
+      if (ticks === 3) links[0].mode = "direct";
+      if (ticks === 4) links[2].mode = "direct";
+      if (ticks === 6) Object.assign(links[1], { mode: "relayed", endpoint: null });
       rxRate = Math.round(40_000 + Math.random() * 380_000);
       txRate = Math.round(9_000 + Math.random() * 60_000);
       rx += rxRate;
@@ -89,6 +100,8 @@ export function mockBackend(): Backend {
       set({
         state: "connected", profile_id: p.id, profile_name: p.name, tunnel_ip: "100.79.0.6",
         endpoint: "vpn.netloom.io:51820", since_unix: since, routes, full_tunnel: p.routing.full_tunnel, mtu: p.mtu_override ?? 1380, notes, rx_rate: rxRate, tx_rate: txRate,
+        dns: ["100.79.0.1", "empresa.local"], revision: 5,
+        mesh: { server_enabled: true, disabled_locally: !p.mesh, listen_port: p.mesh ? p.mesh_listen_port : null, links: links.map((l) => ({ ...l })) },
         stats: { rx_bytes: Math.round(rx), tx_bytes: Math.round(tx), last_handshake_secs: Math.floor((Date.now() / 1000 - since) % 120) },
       });
     };
@@ -108,7 +121,7 @@ export function mockBackend(): Backend {
 
   const snapshot = (): Snapshot => ({
     profiles: structuredClone(profiles), active_id: activeId, settings: { ...settings }, state,
-    version: "0.1.1", platform: "windows", demo: true,
+    version: "2.0.0", platform: "windows", demo: true,
   });
 
   const busy = () => !["disconnected", "failed"].includes(state.state);

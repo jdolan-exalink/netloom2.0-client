@@ -2,7 +2,9 @@
 //! El tiempo de tokio está pausado, así que los timeouts de 30 s corren al instante.
 
 use async_trait::async_trait;
-use netloom_core::api::{ControlPlane, ControlPlaneFactory, Delta, Session, TunnelStatus};
+use netloom_core::api::{ControlPlane, ControlPlaneFactory, Delta, Session, StatusReport, TunnelStatus};
+use netloom_core::mesh::{LinkMode, MeshPlan};
+use netloom_core::profile::AuthMethod;
 use netloom_core::controller::{self, ConnState, ControllerHandle, Deps, Timing};
 use netloom_core::profile::Profile;
 use netloom_core::secret::Secret;
@@ -25,6 +27,12 @@ struct FakeServer {
     revision: AtomicI64,
     allowed: Mutex<Vec<String>>,
     statuses: Mutex<Vec<TunnelStatus>>,
+    applied: Mutex<Vec<i64>>,
+    /// Cuántos logins más responder 409 (sesión activa).
+    busy_logins: AtomicU32,
+    mesh: Mutex<Option<Value>>,
+    mesh_reports: Mutex<Vec<(Vec<i64>, Vec<i64>)>>,
+    candidates: Mutex<Vec<(u16, Vec<String>)>>,
 }
 
 impl FakeServer {
@@ -41,8 +49,12 @@ impl FakeServer {
 
 #[async_trait]
 impl ControlPlane for FakeServer {
-    async fn login(&self, _u: &str, p: &Secret, _d: &str) -> netloom_core::error::Result<Session> {
+    async fn login(&self, _u: &str, p: &Secret, _a: AuthMethod) -> netloom_core::error::Result<Session> {
         self.logins.fetch_add(1, Ordering::SeqCst);
+        if self.busy_logins.load(Ordering::SeqCst) > 0 {
+            self.busy_logins.fetch_sub(1, Ordering::SeqCst);
+            return Err(Error::new(ErrorKind::SessionActive, "sesión activa"));
+        }
         if self.wrong_password.load(Ordering::SeqCst) || p.expose() != "correcta" {
             return Err(Error::new(ErrorKind::Auth, "Usuario o contraseña incorrectos."));
         }
@@ -59,8 +71,28 @@ impl ControlPlane for FakeServer {
         let cur = self.revision.load(Ordering::SeqCst);
         Ok(Delta { has_changes: cur > since, current_revision: Some(cur) })
     }
-    async fn report_status(&self, _s: &Session, st: TunnelStatus) -> netloom_core::error::Result<()> {
-        self.statuses.lock().unwrap().push(st);
+    async fn report_status(&self, _s: &Session, r: &StatusReport) -> netloom_core::error::Result<()> {
+        self.statuses.lock().unwrap().push(r.status);
+        if let Some(rev) = r.applied_revision {
+            self.applied.lock().unwrap().push(rev);
+        }
+        Ok(())
+    }
+    async fn mesh_candidates(&self, _s: &Session, port: u16, eps: &[String]) -> netloom_core::error::Result<()> {
+        if self.mesh.lock().unwrap().is_none() {
+            return Err(Error::new(ErrorKind::Unsupported, "404"));
+        }
+        self.candidates.lock().unwrap().push((port, eps.to_vec()));
+        Ok(())
+    }
+    async fn mesh_plan(&self, _s: &Session) -> netloom_core::error::Result<MeshPlan> {
+        match self.mesh.lock().unwrap().clone() {
+            Some(v) => MeshPlan::from_json(&v),
+            None => Err(Error::new(ErrorKind::Unsupported, "404")),
+        }
+    }
+    async fn mesh_status(&self, _s: &Session, d: &[i64], r: &[i64]) -> netloom_core::error::Result<()> {
+        self.mesh_reports.lock().unwrap().push((d.to_vec(), r.to_vec()));
         Ok(())
     }
     async fn disconnect(&self, _s: &Session) -> netloom_core::error::Result<()> {
@@ -136,7 +168,90 @@ async fn connects_and_excludes_local_lan() {
     assert!(h.backend.is_up());
     let conf = h.backend.conf().unwrap();
     assert!(conf.contains("AllowedIPs = 100.79.0.0/16\n"));
+    assert!(conf.contains("ListenPort = 51821"), "puerto fijo para el mesh");
+    tokio::time::sleep(Duration::from_millis(10)).await;
     assert_eq!(h.server.statuses.lock().unwrap().as_slice(), &[TunnelStatus::Connected]);
+    // Confirma la revisión aplicada (NetLoom 2.0 muestra el equipo como sincronizado).
+    assert_eq!(h.server.applied.lock().unwrap().as_slice(), &[0]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn heartbeat_every_10_seconds_with_applied_revision() {
+    let h = harness("correcta");
+    h.server.revision.store(4, Ordering::SeqCst);
+    h.handle.connect();
+    wait_for(&h.handle, connected, Duration::from_secs(60)).await;
+    tokio::time::sleep(Duration::from_secs(35)).await;
+    let applied = h.server.applied.lock().unwrap().clone();
+    assert!(applied.len() >= 4, "latidos: {applied:?}");
+    assert!(applied.iter().all(|r| *r == 4));
+}
+
+#[tokio::test(start_paused = true)]
+async fn retries_login_while_server_sees_previous_session() {
+    let h = harness("correcta");
+    h.server.busy_logins.store(2, Ordering::SeqCst);
+    h.handle.connect();
+    wait_for(&h.handle, connected, Duration::from_secs(120)).await;
+    assert_eq!(h.server.logins.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn gives_up_when_another_device_keeps_the_session() {
+    let h = harness("correcta");
+    h.server.busy_logins.store(100, Ordering::SeqCst);
+    h.handle.connect();
+    let s = wait_for(&h.handle, |s| matches!(s, ConnState::Failed { .. }), Duration::from_secs(300)).await;
+    assert!(matches!(s, ConnState::Failed { kind: ErrorKind::SessionActive, .. }));
+    assert!(!h.backend.is_up());
+}
+
+const MESH_A: &str = "hJ4c8k1oQ0Q6cO2YbU6m2pM9dF4rS0aX3wZ7eT1yV5g=";
+const MESH_B: &str = "Vq2bS6m0sAMRPq1o3PiI0dUHqZlOYn2cDy9bG6Lh0ks=";
+
+#[tokio::test(start_paused = true)]
+async fn mesh_goes_direct_with_reachable_peer() {
+    let h = harness("correcta");
+    *h.server.mesh.lock().unwrap() = Some(json!({"enabled": true, "peers": [
+        {"peer_id": 11, "name": "ana", "public_key": MESH_A, "tunnel_ip": "100.79.0.11", "endpoints": ["190.2.10.4:51821"]},
+        {"peer_id": 12, "name": "bruno", "public_key": MESH_B, "tunnel_ip": "100.79.0.12", "endpoints": ["181.30.5.9:40112"]}
+    ]}));
+    h.backend.mesh_reachable.lock().unwrap().push(MESH_A.into());
+    h.handle.connect();
+    let s = wait_for(
+        &h.handle,
+        |s| matches!(s, ConnState::Connected(i) if i.mesh.links.iter().any(|l| l.mode == LinkMode::Direct)),
+        Duration::from_secs(60),
+    )
+    .await;
+    let ConnState::Connected(info) = s else { unreachable!() };
+    assert_eq!(info.mesh.server_enabled, Some(true));
+    let a = info.mesh.links.iter().find(|l| l.peer_id == 11).unwrap();
+    assert_eq!(a.mode, LinkMode::Direct);
+    let b = info.mesh.links.iter().find(|l| l.peer_id == 12).unwrap();
+    assert_eq!(b.mode, LinkMode::Trying);
+    let peers = h.backend.mesh_peers();
+    assert_eq!(peers[MESH_A], ("190.2.10.4:51821".to_string(), true), "con ruta /32: tráfico directo");
+    assert_eq!(peers[MESH_B].1, false, "sin ruta: el tráfico sigue por el hub");
+    // Candidatos: la IP de la LAN con el puerto fijo.
+    assert_eq!(h.server.candidates.lock().unwrap()[0], (51821, vec!["192.168.70.20:51821".to_string()]));
+    assert!(h.server.mesh_reports.lock().unwrap().iter().any(|(d, _)| d == &vec![11]));
+
+    // El servidor deja de autorizar a "ana": se quita el peer directo.
+    *h.server.mesh.lock().unwrap() = Some(json!({"enabled": false}));
+    wait_for(&h.handle, |s| matches!(s, ConnState::Connected(i) if i.mesh.links.is_empty()), Duration::from_secs(30)).await;
+    assert!(h.backend.mesh_peers().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn old_server_without_mesh_is_not_asked_again() {
+    let h = harness("correcta");
+    h.handle.connect();
+    let s = wait_for(&h.handle, |s| matches!(s, ConnState::Connected(i) if i.mesh.server_enabled == Some(false)), Duration::from_secs(60)).await;
+    let ConnState::Connected(info) = s else { unreachable!() };
+    assert!(info.notes.iter().any(|n| n.contains("no tiene mesh")));
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert!(h.server.candidates.lock().unwrap().is_empty());
 }
 
 #[tokio::test(start_paused = true)]

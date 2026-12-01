@@ -18,6 +18,9 @@ function blank(): Profile {
     routing: { full_tunnel: false, allowed_ips_override: [], lan_exclude: [], auto_lan_exclude: true },
     wg_port_override: null,
     mtu_override: null,
+    auth_method: "auto",
+    mesh: true,
+    mesh_listen_port: 51821,
   };
 }
 
@@ -49,6 +52,7 @@ export function EditNode({ id }: { id: string | null }) {
     const bad = (list: string) => splitList(list).filter((x) => !CIDR.test(x));
     if (bad(lan).length) e.lan = `No son redes válidas: ${bad(lan).join(", ")}`;
     if (p.mtu_override != null && (p.mtu_override < 576 || p.mtu_override > 1500)) e.mtu = "Entre 576 y 1500.";
+    if (!(p.mesh_listen_port >= 1024 && p.mesh_listen_port <= 65535)) e.meshPort = "Entre 1024 y 65535.";
     if (bad(override).length) e.override = `No son redes válidas: ${bad(override).join(", ")}`;
     if (p.tls.mode === "pinned" && p.tls.sha256.replace(/[^0-9a-f]/gi, "").length !== 64) e.fp = "La huella SHA-256 tiene 64 caracteres hexadecimales.";
     if (p.base_url.trim().startsWith("http://") && !p.allow_plain_http) e.url = "Con http:// la contraseña viaja sin cifrar. Activalo abajo para este nodo, o usá https://.";
@@ -163,6 +167,26 @@ export function EditNode({ id }: { id: string | null }) {
             <TextInput value={p.username} onChange={(e) => set("username", e.target.value)} placeholder="usuario o DOMINIO\usuario" autoComplete="username" spellCheck={false} />
           </Field>
           <Field
+            label="Tipo de cuenta"
+            hint={
+              p.auth_method === "auto"
+                ? "El servidor prueba Active Directory y, si no, sus usuarios locales."
+                : p.auth_method === "ad"
+                  ? "Solo cuentas del dominio (Active Directory)."
+                  : "Solo usuarios creados en el panel de NETLoom."
+            }
+          >
+            <Segmented
+              value={p.auth_method}
+              onChange={(v) => set("auth_method", v)}
+              options={[
+                { value: "auto", label: "Automático" },
+                { value: "ad", label: "Dominio (AD)" },
+                { value: "local", label: "Local" },
+              ]}
+            />
+          </Field>
+          <Field
             label="Contraseña"
             hint={
               existing?.has_password
@@ -194,6 +218,17 @@ export function EditNode({ id }: { id: string | null }) {
               <TextInput value={lan} onChange={(e) => setLan(e.target.value)} placeholder="192.168.1.0/24" spellCheck={false} className="font-mono text-[13px]" />
             </Field>
           </div>
+        </section>
+
+        <section>
+          <p className="mb-2 px-1 text-xs font-semibold text-slate-600 dark:text-slate-400">Mesh</p>
+          <Card className="overflow-hidden">
+            <Row
+              title="Conexiones directas entre equipos"
+              desc="Si el servidor tiene el mesh activo, el tráfico con otros equipos va directo en vez de pasar por el servidor. Si no se puede, sigue por el servidor sin cortarse."
+              control={<Toggle label="Conexiones directas entre equipos" checked={p.mesh} onChange={(v) => set("mesh", v)} />}
+            />
+          </Card>
         </section>
 
         <section>
@@ -238,6 +273,19 @@ export function EditNode({ id }: { id: string | null }) {
                   <TextInput value={p.device_name} onChange={(e) => set("device_name", e.target.value)} placeholder="automático" />
                 </Field>
               </div>
+              {p.mesh && (
+                <Field label="Puerto local del mesh (UDP)" error={errors.meshPort} hint="Los otros equipos se conectan directo a este puerto. Cambialo solo si 51821 está ocupado.">
+                  <TextInput
+                    inputMode="numeric"
+                    value={p.mesh_listen_port || ""}
+                    onChange={(e) => {
+                      const n = parseInt(e.target.value.replace(/\D/g, "").slice(0, 5), 10);
+                      set("mesh_listen_port", Number.isFinite(n) ? n : 0);
+                    }}
+                    placeholder="51821"
+                  />
+                </Field>
+              )}
             </div>
           )}
         </section>

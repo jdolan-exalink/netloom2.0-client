@@ -1,0 +1,414 @@
+//! Mesh de NetLoom 2.0: enlaces WireGuard directos entre equipos, con el hub como respaldo.
+//!
+//! Contrato del servidor (`docs/superpowers/specs/2026-12-01-mesh-design.md` en NetLoom 2.0):
+//!
+//! 1. El equipo reporta sus candidatos: `POST /mesh/candidates {peer_id, listen_port, local_endpoints}`.
+//! 2. Pide con quién puede ir directo: `GET /mesh?peer_id=` → `{enabled, peers: [...]}`.
+//!    El primer endpoint de cada par es el que el hub ve (detrás del NAT), como un STUN.
+//! 3. Por cada par prueba los endpoints en orden. Mientras prueba, el peer directo no tiene
+//!    AllowedIPs, así que el tráfico sigue yendo por el hub. Cuando hay handshake, le asigna
+//!    `tunnel_ip/32`: WireGuard prefiere la ruta más específica y el tráfico pasa a ir directo.
+//! 4. Si no hay handshake en [`DIRECT_TIMEOUT`] con ningún endpoint, quita el peer (vuelve el hub)
+//!    y reintenta después de [`BACKOFF`].
+//! 5. Reporta `POST /mesh/status {peer_id, direct, relayed}` para el mapa del panel.
+//!
+//! Este módulo es lógica pura: recibe la lista deseada y los handshakes, y devuelve las
+//! acciones a aplicar en el backend. Así se testea sin WireGuard ni privilegios.
+
+use crate::error::{Error, ErrorKind, Result};
+use crate::wgconf::PublicKey;
+use serde::Serialize;
+use serde_json::Value;
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
+
+/// Segundos sin handshake antes de probar el siguiente endpoint.
+pub const DIRECT_TIMEOUT: u64 = 20;
+/// Segundos antes de volver a intentar un par que quedó por el hub.
+pub const BACKOFF: u64 = 60;
+/// Un handshake de hace menos de esto indica enlace vivo (WireGuard renueva cada 2 min).
+pub const HANDSHAKE_FRESH: u64 = 180;
+/// Puerto local por defecto para WireGuard cuando el mesh está activo.
+pub const DEFAULT_LISTEN_PORT: u16 = 51821;
+
+/// Un equipo con el que el servidor autoriza un enlace directo. Todo validado.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MeshPeer {
+    pub peer_id: i64,
+    pub name: String,
+    pub public_key: PublicKey,
+    pub tunnel_ip: IpAddr,
+    pub endpoints: Vec<SocketAddr>,
+    pub keepalive: u16,
+}
+
+/// Respuesta de `GET /mesh`, validada. Los pares inválidos se descartan con aviso.
+#[derive(Debug, Clone, Default)]
+pub struct MeshPlan {
+    pub enabled: bool,
+    pub peers: Vec<MeshPeer>,
+    pub warnings: Vec<String>,
+}
+
+impl MeshPlan {
+    pub fn from_json(v: &Value) -> Result<Self> {
+        let enabled = v
+            .get("enabled")
+            .and_then(Value::as_bool)
+            .ok_or_else(|| Error::new(ErrorKind::Server, "Respuesta de mesh sin 'enabled'."))?;
+        let mut plan = MeshPlan { enabled, ..Default::default() };
+        if !enabled {
+            return Ok(plan);
+        }
+        for raw in v.get("peers").and_then(Value::as_array).into_iter().flatten() {
+            match parse_peer(raw) {
+                Ok(p) => plan.peers.push(p),
+                Err(e) => plan.warnings.push(format!("par de mesh descartado: {}", e.message)),
+            }
+        }
+        Ok(plan)
+    }
+}
+
+fn parse_peer(v: &Value) -> Result<MeshPeer> {
+    let bad = |m: &str| Error::new(ErrorKind::InvalidConfig, m.to_owned());
+    let peer_id = v.get("peer_id").and_then(Value::as_i64).ok_or_else(|| bad("sin peer_id"))?;
+    let name: String = v
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(80)
+        .collect();
+    let public_key = PublicKey::parse("mesh.public_key", v.get("public_key").and_then(Value::as_str).unwrap_or(""))?;
+    let tunnel_ip: IpAddr = v
+        .get("tunnel_ip")
+        .and_then(Value::as_str)
+        .and_then(|s| s.split('/').next())
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| bad("tunnel_ip inválida"))?;
+    let endpoints: Vec<SocketAddr> = v
+        .get("endpoints")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e.as_str()?.parse::<SocketAddr>().ok())
+        .filter(|a| a.port() != 0 && !a.ip().is_unspecified())
+        .take(8)
+        .collect();
+    if endpoints.is_empty() {
+        return Err(bad("sin endpoints válidos"));
+    }
+    let keepalive = v.get("persistent_keepalive").and_then(Value::as_u64).unwrap_or(5).clamp(1, 120) as u16;
+    Ok(MeshPeer { peer_id, name, public_key, tunnel_ip, endpoints, keepalive })
+}
+
+/// Cambio a aplicar en la interfaz WireGuard.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MeshAction {
+    /// Crear/actualizar el peer directo apuntando a `endpoint`, **sin** AllowedIPs: el
+    /// keepalive dispara el handshake y el tráfico sigue por el hub mientras tanto.
+    Probe { public_key: String, endpoint: SocketAddr, keepalive: u16 },
+    /// Hay handshake: el tráfico hacia `tunnel_ip/32` pasa a ir directo.
+    Route { public_key: String, tunnel_ip: IpAddr },
+    /// Quitar el peer directo (el tráfico vuelve al hub).
+    Remove { public_key: String },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LinkMode {
+    Trying,
+    Direct,
+    Relayed,
+}
+
+/// Estado de un enlace, para la UI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MeshLinkView {
+    pub peer_id: i64,
+    pub name: String,
+    pub tunnel_ip: String,
+    pub mode: LinkMode,
+    /// Endpoint en uso (o el que se está probando).
+    pub endpoint: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct PeerState {
+    peer: MeshPeer,
+    mode: LinkMode,
+    idx: usize,
+    since: u64,
+    retry_at: u64,
+}
+
+/// Máquina de estados por par: probando endpoint i → directo, o por el hub con reintento.
+#[derive(Debug, Default)]
+pub struct Mesh {
+    state: HashMap<i64, PeerState>,
+}
+
+/// Resultado de una vuelta de reconciliación.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Reconciled {
+    pub actions: Vec<MeshAction>,
+    pub direct: Vec<i64>,
+    pub relayed: Vec<i64>,
+    /// Eventos para el log ("DIRECT con X", "sin camino directo a Y").
+    pub events: Vec<String>,
+}
+
+impl Mesh {
+    /// Compara lo deseado con lo que hay y devuelve qué hacer.
+    ///
+    /// `handshakes`: clave pública → unix del último handshake (0 = nunca), de `wg show`.
+    pub fn reconcile(&mut self, desired: &[MeshPeer], handshakes: &HashMap<String, u64>, now: u64) -> Reconciled {
+        let mut out = Reconciled::default();
+        let wanted: HashMap<i64, &MeshPeer> = desired.iter().map(|p| (p.peer_id, p)).collect();
+
+        let mut gone: Vec<i64> = self.state.keys().filter(|id| !wanted.contains_key(id)).copied().collect();
+        gone.sort_unstable();
+        for id in gone {
+            let st = self.state.remove(&id).expect("existe");
+            out.actions.push(MeshAction::Remove { public_key: st.peer.public_key.as_str().to_owned() });
+            out.events.push(format!("{} ya no está autorizado para ir directo", st.peer.name));
+        }
+
+        let mut ids: Vec<i64> = wanted.keys().copied().collect();
+        ids.sort_unstable();
+        for id in ids {
+            let p = wanted[&id];
+            let key = p.public_key.as_str().to_owned();
+            let restart = match self.state.get(&id) {
+                None => true,
+                Some(st) => {
+                    (st.mode == LinkMode::Relayed && now >= st.retry_at) || st.peer.public_key != p.public_key
+                }
+            };
+            if restart {
+                if let Some(old) = self.state.get(&id) {
+                    if old.peer.public_key != p.public_key {
+                        out.actions.push(MeshAction::Remove { public_key: old.peer.public_key.as_str().to_owned() });
+                    }
+                }
+                self.state.insert(id, PeerState { peer: p.clone(), mode: LinkMode::Trying, idx: 0, since: now, retry_at: 0 });
+                out.actions.push(MeshAction::Probe { public_key: key.clone(), endpoint: p.endpoints[0], keepalive: p.keepalive });
+                out.events.push(format!("probando enlace directo con {} en {}", p.name, p.endpoints[0]));
+            }
+            let st = self.state.get_mut(&id).expect("insertado");
+            // Endpoints nuevos del servidor: si el índice quedó fuera, se reinicia la prueba.
+            st.peer = p.clone();
+            if st.idx >= p.endpoints.len() {
+                st.idx = 0;
+            }
+            let hs = handshakes.get(&key).copied().unwrap_or(0);
+            let fresh = hs > 0 && now.saturating_sub(hs) < HANDSHAKE_FRESH;
+            match st.mode {
+                LinkMode::Trying | LinkMode::Direct if fresh => {
+                    if st.mode != LinkMode::Direct {
+                        out.actions.push(MeshAction::Route { public_key: key.clone(), tunnel_ip: p.tunnel_ip });
+                        out.events.push(format!("enlace DIRECTO con {}", p.name));
+                    }
+                    st.mode = LinkMode::Direct;
+                }
+                LinkMode::Direct => {
+                    // Se perdió: el tráfico vuelve al hub y se prueba de nuevo.
+                    st.mode = LinkMode::Trying;
+                    st.idx = 0;
+                    st.since = now;
+                    out.actions.push(MeshAction::Probe { public_key: key.clone(), endpoint: p.endpoints[0], keepalive: p.keepalive });
+                    out.events.push(format!("se perdió el enlace directo con {}; vuelve por el hub mientras prueba", p.name));
+                }
+                LinkMode::Trying if now.saturating_sub(st.since) > DIRECT_TIMEOUT => {
+                    st.idx += 1;
+                    if st.idx < p.endpoints.len() {
+                        st.since = now;
+                        let ep = p.endpoints[st.idx];
+                        out.actions.push(MeshAction::Probe { public_key: key.clone(), endpoint: ep, keepalive: p.keepalive });
+                        out.events.push(format!("probando enlace directo con {} en {ep}", p.name));
+                    } else {
+                        st.mode = LinkMode::Relayed;
+                        st.retry_at = now + BACKOFF;
+                        out.actions.push(MeshAction::Remove { public_key: key.clone() });
+                        out.events.push(format!("sin camino directo a {}; sigue por el hub (reintento en {BACKOFF} s)", p.name));
+                    }
+                }
+                _ => {}
+            }
+            match st.mode {
+                LinkMode::Direct => out.direct.push(id),
+                LinkMode::Relayed => out.relayed.push(id),
+                LinkMode::Trying => {}
+            }
+        }
+        out
+    }
+
+    /// Acciones para quitar todos los enlaces directos (por ejemplo, al apagar el mesh).
+    pub fn clear(&mut self) -> Vec<MeshAction> {
+        let mut keys: Vec<_> = self.state.drain().map(|(_, s)| s.peer.public_key.as_str().to_owned()).collect();
+        keys.sort();
+        keys.into_iter().map(|public_key| MeshAction::Remove { public_key }).collect()
+    }
+
+    /// Olvida el estado sin generar acciones (la interfaz se recreó y ya no tiene esos peers).
+    pub fn forget(&mut self) {
+        self.state.clear();
+    }
+
+    pub fn view(&self) -> Vec<MeshLinkView> {
+        let mut v: Vec<MeshLinkView> = self
+            .state
+            .values()
+            .map(|s| MeshLinkView {
+                peer_id: s.peer.peer_id,
+                name: s.peer.name.clone(),
+                tunnel_ip: s.peer.tunnel_ip.to_string(),
+                mode: s.mode,
+                endpoint: (s.mode != LinkMode::Relayed).then(|| s.peer.endpoints.get(s.idx).map(|e| e.to_string())).flatten(),
+            })
+            .collect();
+        v.sort_by(|a, b| a.name.cmp(&b.name).then(a.peer_id.cmp(&b.peer_id)));
+        v
+    }
+}
+
+/// Endpoints locales a reportar como candidatos: IPv4 de las placas de red, sin loopback,
+/// link-local ni direcciones que caen dentro de las redes de la VPN.
+pub fn local_candidates(local_ips: &[IpAddr], vpn_nets: &[ipnet::IpNet], port: u16) -> Vec<String> {
+    let mut out: Vec<String> = local_ips
+        .iter()
+        .filter_map(|ip| match ip {
+            IpAddr::V4(v4) => Some(*v4),
+            IpAddr::V6(_) => None,
+        })
+        .filter(|ip| !ip.is_loopback() && !ip.is_link_local() && !ip.is_unspecified() && !ip.is_multicast())
+        .filter(|ip| !vpn_nets.iter().any(|n| n.contains(&IpAddr::V4(*ip))))
+        .map(|ip| format!("{ip}:{port}"))
+        .collect();
+    out.sort();
+    out.dedup();
+    out.truncate(8);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    const KA: &str = "xTIBA5rboUvnH4htodjb6e697QjLERt1NAB4mZqp8Dg=";
+    const KB: &str = "YAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmk=";
+
+    fn plan(endpoints: &[&str]) -> Vec<MeshPeer> {
+        MeshPlan::from_json(&json!({
+            "enabled": true,
+            "peers": [{"peer_id": 9, "name": "ana@empresa.local", "public_key": KA, "tunnel_ip": "100.169.0.9",
+                       "endpoints": endpoints, "persistent_keepalive": 5}]
+        }))
+        .unwrap()
+        .peers
+    }
+
+    fn hs(key: &str, t: u64) -> HashMap<String, u64> {
+        HashMap::from([(key.to_owned(), t)])
+    }
+
+    #[test]
+    fn parses_and_discards_invalid_peers() {
+        let p = MeshPlan::from_json(&json!({"enabled": true, "peers": [
+            {"peer_id": 1, "name": "ok", "public_key": KA, "tunnel_ip": "100.169.0.2", "endpoints": ["1.2.3.4:51821", "basura", "10.0.0.2:0"]},
+            {"peer_id": 2, "name": "sin endpoints", "public_key": KB, "tunnel_ip": "100.169.0.3", "endpoints": []},
+            {"peer_id": 3, "name": "clave mala", "public_key": "x", "tunnel_ip": "100.169.0.4", "endpoints": ["1.2.3.4:1"]}
+        ]}))
+        .unwrap();
+        assert_eq!(p.peers.len(), 1);
+        assert_eq!(p.peers[0].endpoints, vec!["1.2.3.4:51821".parse::<SocketAddr>().unwrap()]);
+        assert_eq!(p.warnings.len(), 2);
+        assert!(!MeshPlan::from_json(&json!({"enabled": false})).unwrap().enabled);
+        assert!(MeshPlan::from_json(&json!({})).is_err());
+    }
+
+    #[test]
+    fn probe_then_direct_when_handshake_arrives() {
+        let peers = plan(&["203.0.113.5:40000", "192.168.1.20:51821"]);
+        let mut m = Mesh::default();
+        let r = m.reconcile(&peers, &HashMap::new(), 1000);
+        assert_eq!(
+            r.actions,
+            vec![MeshAction::Probe { public_key: KA.into(), endpoint: "203.0.113.5:40000".parse().unwrap(), keepalive: 5 }]
+        );
+        assert!(r.direct.is_empty() && r.relayed.is_empty());
+
+        let r = m.reconcile(&peers, &hs(KA, 1005), 1010);
+        assert_eq!(r.actions, vec![MeshAction::Route { public_key: KA.into(), tunnel_ip: "100.169.0.9".parse().unwrap() }]);
+        assert_eq!(r.direct, vec![9]);
+        assert_eq!(m.view()[0].mode, LinkMode::Direct);
+
+        // Sigue directo: no hay acciones nuevas.
+        let r = m.reconcile(&peers, &hs(KA, 1100), 1120);
+        assert!(r.actions.is_empty());
+        assert_eq!(r.direct, vec![9]);
+    }
+
+    #[test]
+    fn tries_next_endpoint_then_falls_back_to_hub_and_retries() {
+        let peers = plan(&["203.0.113.5:40000", "192.168.1.20:51821"]);
+        let mut m = Mesh::default();
+        m.reconcile(&peers, &HashMap::new(), 0);
+        let r = m.reconcile(&peers, &HashMap::new(), DIRECT_TIMEOUT + 1);
+        assert!(matches!(&r.actions[0], MeshAction::Probe { endpoint, .. } if endpoint.to_string() == "192.168.1.20:51821"));
+
+        let t = 2 * DIRECT_TIMEOUT + 3;
+        let r = m.reconcile(&peers, &HashMap::new(), t);
+        assert_eq!(r.actions, vec![MeshAction::Remove { public_key: KA.into() }]);
+        assert_eq!(r.relayed, vec![9]);
+
+        // Antes del backoff no hace nada; después vuelve a probar desde el primer endpoint.
+        assert!(m.reconcile(&peers, &HashMap::new(), t + BACKOFF - 1).actions.is_empty());
+        let r = m.reconcile(&peers, &HashMap::new(), t + BACKOFF);
+        assert!(matches!(&r.actions[0], MeshAction::Probe { endpoint, .. } if endpoint.to_string() == "203.0.113.5:40000"));
+    }
+
+    #[test]
+    fn lost_direct_link_goes_back_to_hub_while_probing() {
+        let peers = plan(&["203.0.113.5:40000"]);
+        let mut m = Mesh::default();
+        m.reconcile(&peers, &HashMap::new(), 0);
+        m.reconcile(&peers, &hs(KA, 1), 2);
+        // El último handshake envejece: hay que sacar la ruta /32 (Probe deja AllowedIPs vacío).
+        let r = m.reconcile(&peers, &hs(KA, 1), 1 + HANDSHAKE_FRESH + 5);
+        assert!(matches!(r.actions[0], MeshAction::Probe { .. }));
+        assert!(r.direct.is_empty());
+    }
+
+    #[test]
+    fn removes_peers_no_longer_allowed_and_handles_key_change() {
+        let peers = plan(&["203.0.113.5:40000"]);
+        let mut m = Mesh::default();
+        m.reconcile(&peers, &HashMap::new(), 0);
+        let r = m.reconcile(&[], &HashMap::new(), 5);
+        assert_eq!(r.actions, vec![MeshAction::Remove { public_key: KA.into() }]);
+        assert!(m.view().is_empty());
+
+        m.reconcile(&peers, &HashMap::new(), 10);
+        let mut rotated = peers.clone();
+        rotated[0].public_key = PublicKey::parse("k", KB).unwrap();
+        let r = m.reconcile(&rotated, &HashMap::new(), 11);
+        assert_eq!(r.actions[0], MeshAction::Remove { public_key: KA.into() });
+        assert!(matches!(&r.actions[1], MeshAction::Probe { public_key, .. } if public_key == KB));
+        assert_eq!(m.clear(), vec![MeshAction::Remove { public_key: KB.into() }]);
+    }
+
+    #[test]
+    fn local_candidates_skip_vpn_and_loopback() {
+        let ips: Vec<IpAddr> = ["127.0.0.1", "192.168.1.20", "100.169.0.6", "169.254.3.3", "fe80::1", "10.0.0.5"]
+            .iter()
+            .map(|s| s.parse().unwrap())
+            .collect();
+        let vpn = vec!["100.169.0.0/16".parse().unwrap()];
+        assert_eq!(local_candidates(&ips, &vpn, 51821), vec!["10.0.0.5:51821", "192.168.1.20:51821"]);
+    }
+}

@@ -1,9 +1,11 @@
 //! Backends que levantan el túnel WireGuard en cada sistema operativo.
 
-use crate::error::Result;
+use crate::error::{Error, ErrorKind, Result};
+use crate::mesh::MeshAction;
 use crate::wgconf::TunnelConfig;
 use async_trait::async_trait;
 use serde::Serialize;
+use std::collections::HashMap;
 
 pub mod mock;
 #[cfg(unix)]
@@ -28,31 +30,93 @@ pub trait TunnelBackend: Send + Sync {
     async fn up(&self, cfg: &TunnelConfig) -> Result<()>;
     /// Baja el túnel. Debe ser idempotente: si no existe, devuelve `Ok`.
     async fn down(&self) -> Result<()>;
-    /// Estadísticas del peer; `None` si el túnel no está levantado.
+    /// Estadísticas: handshake del hub y tráfico total (hub + enlaces directos del mesh).
+    /// `None` si el túnel no está levantado.
     async fn stats(&self) -> Result<Option<TunnelStats>>;
     /// Descripción para el log ("WireGuard for Windows 0.5.3", "wg-quick", ...).
     fn describe(&self) -> String;
+
+    /// Último handshake (unix) de cada peer de la interfaz, por clave pública.
+    async fn peer_handshakes(&self) -> Result<HashMap<String, u64>> {
+        Err(Error::new(ErrorKind::Unsupported, "Este backend no soporta mesh."))
+    }
+    /// Aplica un cambio de enlace directo del mesh sobre la interfaz ya levantada.
+    async fn apply_mesh(&self, _action: &MeshAction) -> Result<()> {
+        Err(Error::new(ErrorKind::Unsupported, "Este backend no soporta mesh."))
+    }
 }
 
-/// Parsea la salida de `wg show <iface> dump`.
+/// Una línea de peer de `wg show <iface> dump`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DumpPeer {
+    pub public_key: String,
+    pub latest_handshake: u64,
+    pub rx: u64,
+    pub tx: u64,
+}
+
+/// Parsea los peers de `wg show <iface> dump`.
 ///
 /// Primera línea: la interfaz. Siguientes: un peer por línea, separado por tabs:
 /// `public_key preshared_key endpoint allowed_ips latest_handshake rx tx keepalive`.
-pub fn parse_wg_dump(out: &str, now_unix: u64) -> Option<TunnelStats> {
-    let mut lines = out.lines().filter(|l| !l.trim().is_empty());
-    lines.next()?; // interfaz
-    let peer: Vec<&str> = lines.next()?.split('\t').collect();
-    if peer.len() < 8 {
-        return None;
-    }
-    let hs: u64 = peer[4].trim().parse().ok()?;
-    let rx: u64 = peer[5].trim().parse().ok()?;
-    let tx: u64 = peer[6].trim().parse().ok()?;
+pub fn parse_dump_peers(out: &str) -> Vec<DumpPeer> {
+    out.lines()
+        .filter(|l| !l.trim().is_empty())
+        .skip(1)
+        .filter_map(|line| {
+            let f: Vec<&str> = line.split('\t').collect();
+            if f.len() < 8 {
+                return None;
+            }
+            Some(DumpPeer {
+                public_key: f[0].trim().to_owned(),
+                latest_handshake: f[4].trim().parse().ok()?,
+                rx: f[5].trim().parse().ok()?,
+                tx: f[6].trim().parse().ok()?,
+            })
+        })
+        .collect()
+}
+
+/// Estadísticas a partir del dump: el handshake es el del hub (`hub_key`; si no se conoce,
+/// el primer peer) y el tráfico es la suma de todos los peers, para contar también el mesh.
+pub fn parse_wg_dump(out: &str, now_unix: u64, hub_key: Option<&str>) -> Option<TunnelStats> {
+    let peers = parse_dump_peers(out);
+    let hub = match hub_key {
+        Some(k) => peers.iter().find(|p| p.public_key == k)?,
+        None => peers.first()?,
+    };
     Some(TunnelStats {
-        rx_bytes: rx,
-        tx_bytes: tx,
-        last_handshake_secs: (hs > 0).then(|| now_unix.saturating_sub(hs)),
+        rx_bytes: peers.iter().map(|p| p.rx).sum(),
+        tx_bytes: peers.iter().map(|p| p.tx).sum(),
+        last_handshake_secs: (hub.latest_handshake > 0).then(|| now_unix.saturating_sub(hub.latest_handshake)),
     })
+}
+
+/// Argumentos de `wg set <iface> ...` para una acción del mesh. Los valores ya vienen
+/// validados (clave base64 de 32 bytes, `SocketAddr`, `IpAddr`) y van como argumentos
+/// separados, sin shell de por medio.
+pub fn wg_set_args(iface: &str, action: &MeshAction) -> Vec<String> {
+    let mut a = vec!["set".to_owned(), iface.to_owned(), "peer".to_owned()];
+    match action {
+        MeshAction::Probe { public_key, endpoint, keepalive } => {
+            a.extend([
+                public_key.clone(),
+                "endpoint".into(),
+                endpoint.to_string(),
+                "allowed-ips".into(),
+                String::new(),
+                "persistent-keepalive".into(),
+                keepalive.to_string(),
+            ]);
+        }
+        MeshAction::Route { public_key, tunnel_ip } => {
+            let prefix = if tunnel_ip.is_ipv4() { 32 } else { 128 };
+            a.extend([public_key.clone(), "allowed-ips".into(), format!("{tunnel_ip}/{prefix}")]);
+        }
+        MeshAction::Remove { public_key } => a.extend([public_key.clone(), "remove".into()]),
+    }
+    a
 }
 
 /// Backend adecuado para este sistema.
@@ -81,18 +145,41 @@ mod tests {
     #[test]
     fn parses_dump() {
         let out = "privkey\tpubkey\t51820\toff\nPEERKEY\t(none)\t1.2.3.4:51820\t10.0.0.0/8\t1000\t2048\t4096\t25\n";
-        let s = parse_wg_dump(out, 1030).unwrap();
+        let s = parse_wg_dump(out, 1030, None).unwrap();
         assert_eq!(s, TunnelStats { rx_bytes: 2048, tx_bytes: 4096, last_handshake_secs: Some(30) });
+    }
+
+    #[test]
+    fn hub_handshake_and_total_traffic_with_mesh_peers() {
+        let out = "i\tp\t51821\toff\n\
+                   MESH\t(none)\t5.6.7.8:51821\t100.169.0.9/32\t1020\t100\t200\t5\n\
+                   HUB\t(none)\t1.2.3.4:51820\t100.169.0.0/16\t900\t1000\t2000\t25\n";
+        let s = parse_wg_dump(out, 1000, Some("HUB")).unwrap();
+        assert_eq!(s, TunnelStats { rx_bytes: 1100, tx_bytes: 2200, last_handshake_secs: Some(100) });
+        assert_eq!(parse_wg_dump(out, 1000, Some("OTRO")), None);
+        assert_eq!(parse_dump_peers(out).len(), 2);
     }
 
     #[test]
     fn no_handshake_yet() {
         let out = "i\nP\t(none)\t(none)\t10.0.0.0/8\t0\t0\t148\t25\n";
-        assert_eq!(parse_wg_dump(out, 5).unwrap().last_handshake_secs, None);
+        assert_eq!(parse_wg_dump(out, 5, None).unwrap().last_handshake_secs, None);
     }
 
     #[test]
     fn interface_without_peer() {
-        assert_eq!(parse_wg_dump("i\n", 5), None);
+        assert_eq!(parse_wg_dump("i\n", 5, None), None);
+    }
+
+    #[test]
+    fn wg_set_arguments() {
+        let probe = MeshAction::Probe { public_key: "K".into(), endpoint: "1.2.3.4:5".parse().unwrap(), keepalive: 5 };
+        assert_eq!(
+            wg_set_args("netloom0", &probe),
+            ["set", "netloom0", "peer", "K", "endpoint", "1.2.3.4:5", "allowed-ips", "", "persistent-keepalive", "5"]
+        );
+        let route = MeshAction::Route { public_key: "K".into(), tunnel_ip: "100.169.0.9".parse().unwrap() };
+        assert_eq!(wg_set_args("x", &route)[3..], ["K", "allowed-ips", "100.169.0.9/32"]);
+        assert_eq!(wg_set_args("x", &MeshAction::Remove { public_key: "K".into() })[3..], ["K", "remove"]);
     }
 }

@@ -113,7 +113,13 @@ pub struct TunnelConfig {
     pub private_key: WgKey,
     pub addresses: Vec<IpNet>,
     pub dns: Vec<IpAddr>,
+    /// Dominios de búsqueda (se agregan a la línea `DNS =`, como aceptan wg-quick y
+    /// WireGuard para Windows). Con DNS split del servidor, son los dominios internos.
+    pub dns_search: Vec<String>,
     pub mtu: Option<u16>,
+    /// Puerto UDP local fijo. Lo necesita el mesh: el hub ve este puerto (detrás del NAT)
+    /// y se lo pasa a los otros equipos como candidato para el enlace directo.
+    pub listen_port: Option<u16>,
     pub server_public_key: PublicKey,
     pub preshared_key: Option<WgKey>,
     pub endpoint: Endpoint,
@@ -147,8 +153,12 @@ impl TunnelConfig {
         let _ = writeln!(s, "PrivateKey = {}", self.private_key.expose());
         let _ = writeln!(s, "Address = {}", join(&self.addresses));
         if !self.dns.is_empty() {
-            let dns = self.dns.iter().map(|d| d.to_string()).collect::<Vec<_>>().join(", ");
-            let _ = writeln!(s, "DNS = {dns}");
+            let mut items: Vec<String> = self.dns.iter().map(|d| d.to_string()).collect();
+            items.extend(self.dns_search.iter().cloned());
+            let _ = writeln!(s, "DNS = {}", items.join(", "));
+        }
+        if let Some(port) = self.listen_port {
+            let _ = writeln!(s, "ListenPort = {port}");
         }
         if let Some(mtu) = self.mtu {
             let _ = writeln!(s, "MTU = {mtu}");
@@ -210,16 +220,33 @@ impl ServerConfig {
             return Err(invalid("peer.address vacío"));
         }
 
-        let dns = match str_or_list(&peer, &["dns"]).or_else(|| str_or_list(&iface, &["dns"])) {
-            Some(items) => items
-                .iter()
-                .map(|d| {
-                    d.parse::<IpAddr>()
-                        .map_err(|_| invalid(format!("peer.dns: '{}' no es una IP", sanitize(d))))
-                })
-                .collect::<Result<Vec<_>>>()?,
-            None => Vec::new(),
-        };
+        // `dns` puede traer IPs y dominios de búsqueda mezclados ("10.0.0.1, empresa.local").
+        // Además se aceptan `dns_domains`/`search_domains`/`vpn_domain` si el servidor los manda.
+        let mut dns = Vec::new();
+        let mut dns_search = Vec::new();
+        let dns_items = str_or_list(&peer, &["dns"]).or_else(|| str_or_list(&iface, &["dns"])).unwrap_or_default();
+        let domain_items = ["dns_domains", "search_domains", "vpn_domain"]
+            .iter()
+            .find_map(|k| str_or_list(&iface, &[k]).or_else(|| str_or_list(&peer, &[k])).or_else(|| str_or_list(v, &[k])))
+            .unwrap_or_default();
+        for d in dns_items.iter().chain(domain_items.iter()) {
+            if let Ok(ip) = d.parse::<IpAddr>() {
+                if !dns.contains(&ip) {
+                    dns.push(ip);
+                }
+            } else if is_domain(d) {
+                let d = d.trim_end_matches('.').to_ascii_lowercase();
+                if !dns_search.contains(&d) {
+                    dns_search.push(d);
+                }
+            } else {
+                return Err(invalid(format!("dns: '{}' no es una IP ni un dominio", sanitize(d))));
+            }
+        }
+        if dns.is_empty() && !dns_search.is_empty() {
+            warnings.push("El servidor mandó dominios de búsqueda sin servidor DNS; se ignoran.".into());
+            dns_search.clear();
+        }
 
         let mtu = match num_field(&peer, &["mtu"]).or_else(|| num_field(&iface, &["mtu"])) {
             Some(m) if (576..=9000).contains(&m) => Some(m as u16),
@@ -291,7 +318,9 @@ impl ServerConfig {
                 private_key,
                 addresses,
                 dns,
+                dns_search,
                 mtu,
+                listen_port: None,
                 server_public_key,
                 preshared_key,
                 endpoint,
@@ -324,11 +353,10 @@ fn parse_port(field: &str, p: &str) -> Result<u16> {
     }
 }
 
-fn validate_host(host: &str) -> Result<()> {
-    if host.parse::<IpAddr>().is_ok() {
-        return Ok(());
-    }
-    let ok = !host.is_empty()
+/// Nombre DNS válido (sin espacios, comas ni saltos: nada que se pueda inyectar en el `.conf`).
+pub(crate) fn is_domain(host: &str) -> bool {
+    let host = host.strip_suffix('.').unwrap_or(host);
+    !host.is_empty()
         && host.len() <= 253
         && host.split('.').all(|label| {
             !label.is_empty()
@@ -336,8 +364,14 @@ fn validate_host(host: &str) -> Result<()> {
                 && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
                 && !label.starts_with('-')
                 && !label.ends_with('-')
-        });
-    if ok {
+        })
+}
+
+fn validate_host(host: &str) -> Result<()> {
+    if host.parse::<IpAddr>().is_ok() {
+        return Ok(());
+    }
+    if is_domain(host) {
         Ok(())
     } else {
         Err(invalid(format!("endpoint: host inválido '{}'", sanitize(host))))
@@ -423,6 +457,27 @@ mod tests {
         assert!(conf.contains("AllowedIPs = 100.79.0.0/16, 192.168.70.0/24"));
         assert!(conf.contains("DNS = 1.1.1.1"));
         assert!(conf.contains("PersistentKeepalive = 25"));
+    }
+
+    #[test]
+    fn dns_with_search_domains_and_listen_port() {
+        let mut v = sample();
+        v["peer"]["dns"] = json!("10.0.0.53, empresa.local");
+        v["vpn_domain"] = json!("corp.example.com");
+        let mut c = ServerConfig::from_json(&v).unwrap();
+        assert_eq!(c.tunnel.dns_search, vec!["empresa.local", "corp.example.com"]);
+        c.tunnel.listen_port = Some(51821);
+        let conf = c.tunnel.to_conf();
+        assert!(conf.contains("DNS = 10.0.0.53, empresa.local, corp.example.com"), "{conf}");
+        assert!(conf.contains("ListenPort = 51821"));
+
+        let mut v = sample();
+        v["peer"]["dns"] = json!("10.0.0.53\nPostUp = calc.exe");
+        assert!(ServerConfig::from_json(&v).is_err());
+        let mut v = sample();
+        v["peer"]["dns"] = json!(null);
+        let c = ServerConfig::from_json(&v).unwrap();
+        assert!(!c.tunnel.to_conf().contains("DNS"));
     }
 
     #[test]

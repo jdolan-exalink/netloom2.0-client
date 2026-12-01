@@ -2,7 +2,9 @@
 
 export type ErrorKind =
   | "auth" | "tls" | "network" | "server" | "invalid_config" | "profile"
-  | "tunnel" | "permission" | "no_handshake" | "storage" | "cancelled" | "unsupported";
+  | "tunnel" | "permission" | "no_handshake" | "storage" | "session_active" | "cancelled" | "unsupported";
+
+export type AuthMethod = "auto" | "ad" | "local";
 
 export type TlsMode = { mode: "verify" } | { mode: "pinned"; sha256: string } | { mode: "insecure" };
 
@@ -24,6 +26,9 @@ export interface Profile {
   routing: RoutingPolicy;
   wg_port_override: number | null;
   mtu_override: number | null;
+  auth_method: AuthMethod;
+  mesh: boolean;
+  mesh_listen_port: number;
 }
 
 export interface ProfileView extends Profile {
@@ -60,6 +65,26 @@ export interface ConnectedInfo {
   full_tunnel: boolean;
   mtu: number;
   notes: string[];
+  dns: string[];
+  revision: number;
+  mesh: MeshInfo;
+}
+
+export type LinkMode = "trying" | "direct" | "relayed";
+
+export interface MeshLinkView {
+  peer_id: number;
+  name: string;
+  tunnel_ip: string;
+  mode: LinkMode;
+  endpoint: string | null;
+}
+
+export interface MeshInfo {
+  server_enabled: boolean | null;
+  disabled_locally: boolean;
+  listen_port: number | null;
+  links: MeshLinkView[];
 }
 
 export type ConnState =

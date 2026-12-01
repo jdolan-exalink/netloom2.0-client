@@ -12,8 +12,9 @@
 //!       └──Disconnect────────── Failed ◀── error de credenciales ─────────── Reconnecting (backoff)
 //! ```
 
-use crate::api::{ControlPlane, ControlPlaneFactory, Session, TunnelStatus};
+use crate::api::{ControlPlane, ControlPlaneFactory, Session, StatusReport, TunnelStatus};
 use crate::error::{Error, ErrorKind, Result};
+use crate::mesh::{local_candidates, Mesh, MeshLinkView};
 use crate::profile::Profile;
 use crate::routing::plan_routes;
 use crate::secret::Secret;
@@ -29,6 +30,8 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{interval, sleep, Instant, MissedTickBehavior};
 use tracing::{info, warn};
 use uuid::Uuid;
+
+const MESH_UNSUPPORTED_NOTE: &str = "El servidor no tiene mesh (NetLoom 1.x): todo el tráfico va por el hub.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -56,6 +59,22 @@ pub struct ConnectedInfo {
     /// MTU aplicado al túnel.
     pub mtu: u16,
     pub notes: Vec<String>,
+    /// Servidores DNS y dominios de búsqueda aplicados al túnel.
+    pub dns: Vec<String>,
+    /// Revisión de configuración del servidor que está aplicada.
+    pub revision: i64,
+    pub mesh: MeshInfo,
+}
+
+/// Estado del mesh para la UI.
+#[derive(Debug, Clone, PartialEq, Serialize, Default)]
+pub struct MeshInfo {
+    /// `None`: todavía no se consultó. `Some(false)`: el servidor no tiene mesh o lo tiene apagado.
+    pub server_enabled: Option<bool>,
+    /// El usuario lo desactivó en el nodo.
+    pub disabled_locally: bool,
+    pub listen_port: Option<u16>,
+    pub links: Vec<MeshLinkView>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -90,6 +109,11 @@ pub struct Timing {
     /// WireGuard renueva claves cada 2 min; sin handshake en 3 min, el enlace está caído.
     pub stale_handshake: Duration,
     pub backoff_max: Duration,
+    /// Latido al servidor (`/status`) y vuelta del mesh. NetLoom 2.0 considera activa una
+    /// sesión con latido de hace menos de 30 s y vence candidatos de mesh a los 5 min.
+    pub heartbeat_every: Duration,
+    /// Espera antes de reintentar un login rechazado con 409 (sesión activa).
+    pub session_busy_wait: Duration,
 }
 
 impl Default for Timing {
@@ -100,6 +124,8 @@ impl Default for Timing {
             sync_every: Duration::from_secs(60),
             stale_handshake: Duration::from_secs(180),
             backoff_max: Duration::from_secs(60),
+            heartbeat_every: Duration::from_secs(10),
+            session_busy_wait: Duration::from_secs(15),
         }
     }
 }
@@ -173,6 +199,9 @@ struct Active {
     last_sample: Option<(Instant, u64, u64)>,
     /// Hasta cuándo se tolera un túnel sin handshake (recién re-aplicado).
     grace_until: Instant,
+    mesh: Mesh,
+    /// Redes de la VPN (para no reportar como candidato una IP que cae adentro).
+    vpn_nets: Vec<ipnet::IpNet>,
 }
 
 enum Interrupt {
@@ -213,6 +242,8 @@ impl Actor {
         stats_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let mut sync_tick = interval(self.deps.timing.sync_every);
         sync_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        let mut beat_tick = interval(self.deps.timing.heartbeat_every);
+        beat_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
         loop {
             if let Some(ack) = self.pending_shutdown.take() {
@@ -225,6 +256,7 @@ impl Actor {
                     c = self.rx.recv() => c,
                     _ = stats_tick.tick() => { self.on_stats().await; continue; }
                     _ = sync_tick.tick() => { self.on_sync().await; continue; }
+                    _ = beat_tick.tick() => { self.on_heartbeat().await; continue; }
                 }
             } else {
                 self.rx.recv().await
@@ -238,6 +270,7 @@ impl Actor {
                     if self.active.is_none() {
                         self.connect(None).await;
                         sync_tick.reset();
+                        beat_tick.reset();
                     }
                 }
                 Some(Command::Disconnect) => self.teardown().await,
@@ -341,19 +374,27 @@ impl Actor {
             self.guarded(sleep(Duration::from_secs(1))).await.map_err(FlowError::Interrupted)?;
         };
 
-        let session = self.session.as_ref().map(|(_, s)| s.clone());
-        if let Some(s) = &session {
-            if let Err(e) = api.report_status(s, TunnelStatus::Connected).await {
-                warn!("[api] report_status: {e}");
-            }
-        }
+        // Configuración aplicada (túnel + rutas + handshake): recién ahora se confirma.
+        let _ = self.deps.store.lock().unwrap().set_revision(profile.id, info.revision);
         let mut info = info;
         info.stats = Some(stats);
         info!("[connect] conectado: {} rutas, endpoint {}", info.routes.len(), info.endpoint);
         self.set(ConnState::Connected(info.clone()));
         let last_sample = Some((Instant::now(), stats.rx_bytes, stats.tx_bytes));
         let grace_until = Instant::now();
-        self.active = Some(Active { profile, api, conf_text: cfg.to_conf(), info, last_sample, grace_until });
+        let vpn_nets = cfg.allowed_ips.iter().chain(cfg.addresses.iter()).copied().collect();
+        self.active = Some(Active {
+            profile,
+            api,
+            conf_text: cfg.to_conf(),
+            info,
+            last_sample,
+            grace_until,
+            mesh: Mesh::default(),
+            vpn_nets,
+        });
+        // Primer latido (confirma la revisión aplicada) y primera vuelta del mesh, ya.
+        self.on_heartbeat().await;
         Ok(())
     }
 
@@ -383,11 +424,27 @@ impl Actor {
             .get(profile.id, SecretKind::Password)?
             .filter(|p| !p.is_empty())
             .ok_or_else(|| Error::new(ErrorKind::Profile, "Falta la contraseña del nodo."))?;
-        info!("[auth] login como '{}'", profile.username);
-        let s = self
-            .guarded(api.login(&profile.username, &password, &profile.device_name))
-            .await
-            .map_err(FlowError::Interrupted)??;
+        info!("[auth] login como '{}' ({})", profile.username, profile.auth_method.as_str());
+        let mut tries = 0;
+        let s = loop {
+            match self.guarded(api.login(&profile.username, &password, profile.auth_method)).await.map_err(FlowError::Interrupted)? {
+                Err(e) if e.kind == ErrorKind::SessionActive && tries < 3 => {
+                    // NetLoom 2.0 rechaza el login durante 30 s después del último latido.
+                    tries += 1;
+                    let wait = self.deps.timing.session_busy_wait;
+                    info!("[auth] el servidor ve una sesión activa; reintento {tries}/3 en {} s", wait.as_secs());
+                    self.guarded(sleep(wait)).await.map_err(FlowError::Interrupted)?;
+                }
+                Err(e) if e.kind == ErrorKind::SessionActive => {
+                    return Err(Error::new(
+                        ErrorKind::SessionActive,
+                        "Este usuario ya está conectado desde otro equipo. Desconectalo allá o pedile al administrador que libere la sesión.",
+                    )
+                    .into())
+                }
+                other => break other?,
+            }
+        };
         if let Ok(json) = serde_json::to_string(&s) {
             let _ = self.deps.secrets.set(profile.id, SecretKind::Session, &Secret::new(json));
         }
@@ -416,6 +473,7 @@ impl Actor {
             }
         );
         cfg.mtu = Some(mtu);
+        cfg.listen_port = profile.mesh.then_some(profile.mesh_listen_port);
         let plan = plan_routes(&sc.server_allowed_ips, &profile.routing, &(self.deps.local_ips)(), cfg.tunnel_ip())?;
         for n in &plan.notes {
             info!("[rutas] {n}");
@@ -427,7 +485,6 @@ impl Actor {
                 s.peer_id = Some(pid.clone());
             }
         }
-        let _ = self.deps.store.lock().unwrap().set_revision(profile.id, sc.revision);
 
         let mut notes = sc.warnings.clone();
         notes.extend(plan.notes.clone());
@@ -444,6 +501,14 @@ impl Actor {
             full_tunnel: profile.routing.full_tunnel,
             mtu,
             notes,
+            dns: cfg.dns.iter().map(|d| d.to_string()).chain(cfg.dns_search.iter().cloned()).collect(),
+            revision: sc.revision,
+            mesh: MeshInfo {
+                server_enabled: None,
+                disabled_locally: !profile.mesh,
+                listen_port: cfg.listen_port,
+                links: Vec::new(),
+            },
         };
         Ok((cfg, info))
     }
@@ -574,13 +639,142 @@ impl Actor {
             self.reconnect("No se pudo aplicar la nueva configuración.".into()).await;
             return;
         }
+        let _ = self.deps.store.lock().unwrap().set_revision(profile.id, info.revision);
         if let Some(a) = self.active.as_mut() {
             info.since_unix = a.info.since_unix;
             a.grace_until = Instant::now() + self.deps.timing.handshake_timeout;
             a.last_sample = None;
             a.conf_text = cfg.to_conf();
+            // La interfaz se recreó sin los peers directos: el mesh arranca de cero.
+            a.mesh.forget();
+            a.vpn_nets = cfg.allowed_ips.iter().chain(cfg.addresses.iter()).copied().collect();
             a.info = info;
             self.state.send_replace(ConnState::Connected(a.info.clone()));
+        }
+        // Confirmación de la revisión aplicada y mesh de nuevo, sin esperar el latido.
+        self.on_heartbeat().await;
+    }
+
+    /// Latido al servidor (con la revisión aplicada) y una vuelta del mesh.
+    async fn on_heartbeat(&mut self) {
+        let Some(active) = self.active.as_ref() else { return };
+        let api = active.api.clone();
+        let profile = active.profile.clone();
+        let stats = active.info.stats;
+        let revision = active.info.revision;
+        // Renueva el token si venció (NetLoom 2.0 no tiene refresh para clientes: es un login).
+        let session = match self.session_for(&profile, &api, false).await {
+            Ok(s) => s,
+            Err(FlowError::Failed(e, _)) => {
+                warn!("[api] latido: sesión: {e}");
+                return;
+            }
+            Err(FlowError::Interrupted(i)) => {
+                self.handle_interrupt(i).await;
+                return;
+            }
+        };
+        let report = StatusReport {
+            status: TunnelStatus::Connected,
+            applied_revision: Some(revision),
+            bytes_sent: stats.map(|s| s.tx_bytes),
+            bytes_received: stats.map(|s| s.rx_bytes),
+        };
+        if let Err(e) = api.report_status(&session, &report).await {
+            if e.kind == ErrorKind::Auth {
+                // Token vencido: el próximo sync hace login de nuevo.
+                self.session = None;
+                let _ = self.deps.secrets.delete(profile.id, SecretKind::Session);
+            }
+            warn!("[api] latido: {e}");
+            return;
+        }
+        if !profile.mesh || self.active.as_ref().map_or(true, |a| self.mesh_unsupported(a)) {
+            return;
+        }
+        self.mesh_round(&api, &session, &profile).await;
+    }
+
+    /// Un servidor 1.x no tiene mesh: no se le vuelve a preguntar en esta conexión.
+    fn mesh_unsupported(&self, a: &Active) -> bool {
+        a.info.notes.iter().any(|n| n == MESH_UNSUPPORTED_NOTE)
+    }
+
+    async fn mesh_round(&mut self, api: &Arc<dyn ControlPlane>, session: &Session, profile: &Profile) {
+        let (port, vpn_nets) = match self.active.as_ref() {
+            Some(a) => (a.info.mesh.listen_port.unwrap_or(profile.mesh_listen_port), a.vpn_nets.clone()),
+            None => return,
+        };
+        let candidates = local_candidates(&(self.deps.local_ips)(), &vpn_nets, port);
+        let plan = match api.mesh_candidates(session, port, &candidates).await {
+            Ok(()) => api.mesh_plan(session).await,
+            Err(e) => Err(e),
+        };
+        let plan = match plan {
+            Ok(p) => p,
+            Err(e) if e.kind == ErrorKind::Unsupported => {
+                info!("[mesh] el servidor no tiene mesh (NetLoom 1.x)");
+                if let Some(a) = self.active.as_mut() {
+                    a.info.mesh.server_enabled = Some(false);
+                    a.info.notes.push(MESH_UNSUPPORTED_NOTE.into());
+                }
+                return;
+            }
+            Err(e) => {
+                warn!("[mesh] {e}");
+                return;
+            }
+        };
+        for w in &plan.warnings {
+            warn!("[mesh] {w}");
+        }
+        let handshakes = if plan.enabled {
+            match self.deps.backend.peer_handshakes().await {
+                Ok(h) => h,
+                Err(e) => {
+                    warn!("[mesh] no se pudieron leer los handshakes: {e}");
+                    return;
+                }
+            }
+        } else {
+            Default::default()
+        };
+        let Some(a) = self.active.as_mut() else { return };
+        let was_enabled = a.info.mesh.server_enabled;
+        a.info.mesh.server_enabled = Some(plan.enabled);
+        let (actions, direct, relayed, events) = if plan.enabled {
+            let r = a.mesh.reconcile(&plan.peers, &handshakes, crate::tunnel::now_unix());
+            (r.actions, r.direct, r.relayed, r.events)
+        } else {
+            if was_enabled == Some(true) {
+                info!("[mesh] el servidor apagó el mesh: todo vuelve por el hub");
+            }
+            (a.mesh.clear(), Vec::new(), Vec::new(), Vec::new())
+        };
+        for ev in &events {
+            info!("[mesh] {ev}");
+        }
+        let mut failed = false;
+        for act in &actions {
+            if let Err(e) = self.deps.backend.apply_mesh(act).await {
+                warn!("[mesh] no se pudo aplicar {act:?}: {e}");
+                failed = true;
+                break;
+            }
+        }
+        let Some(a) = self.active.as_mut() else { return };
+        if failed {
+            // Estado incierto: se quitan los enlaces directos y se reintenta en el próximo latido.
+            for act in a.mesh.clear() {
+                let _ = self.deps.backend.apply_mesh(&act).await;
+            }
+        }
+        a.info.mesh.links = a.mesh.view();
+        self.state.send_replace(ConnState::Connected(a.info.clone()));
+        if plan.enabled {
+            if let Err(e) = api.mesh_status(session, &direct, &relayed).await {
+                warn!("[mesh] estado: {e}");
+            }
         }
     }
 
@@ -603,7 +797,7 @@ impl Actor {
         }
         if let (Some(a), Some((_, s))) = (had, self.session.clone()) {
             let notify = async {
-                let _ = a.api.report_status(&s, TunnelStatus::Disconnected).await;
+                let _ = a.api.report_status(&s, &StatusReport::new(TunnelStatus::Disconnected)).await;
                 let _ = a.api.disconnect(&s).await;
             };
             let _ = tokio::time::timeout(Duration::from_secs(4), notify).await;
