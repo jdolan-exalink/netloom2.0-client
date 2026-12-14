@@ -32,6 +32,7 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 const MESH_UNSUPPORTED_NOTE: &str = "El servidor no tiene mesh (NetLoom 1.x): todo el tráfico va por el hub.";
+const MESH_LOCAL_UNSUPPORTED_NOTE: &str = "Este dispositivo todavía no soporta mesh: todo el tráfico va por el hub.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -728,9 +729,10 @@ impl Actor {
         self.mesh_round(&api, &session, &profile).await;
     }
 
-    /// Un servidor 1.x no tiene mesh: no se le vuelve a preguntar en esta conexión.
+    /// Un servidor 1.x (o un backend sin mesh, como Android por ahora) no tiene mesh:
+    /// no se le vuelve a preguntar en esta conexión.
     fn mesh_unsupported(&self, a: &Active) -> bool {
-        a.info.notes.iter().any(|n| n == MESH_UNSUPPORTED_NOTE)
+        a.info.notes.iter().any(|n| n == MESH_UNSUPPORTED_NOTE || n == MESH_LOCAL_UNSUPPORTED_NOTE)
     }
 
     async fn mesh_round(&mut self, api: &Arc<dyn ControlPlane>, session: &Session, profile: &Profile) {
@@ -764,6 +766,13 @@ impl Actor {
         let handshakes = if plan.enabled {
             match self.deps.backend.peer_handshakes().await {
                 Ok(h) => h,
+                Err(e) if e.kind == ErrorKind::Unsupported => {
+                    info!("[mesh] {e}");
+                    if let Some(a) = self.active.as_mut() {
+                        a.info.notes.push(MESH_LOCAL_UNSUPPORTED_NOTE.into());
+                    }
+                    return;
+                }
                 Err(e) => {
                     warn!("[mesh] no se pudieron leer los handshakes: {e}");
                     return;

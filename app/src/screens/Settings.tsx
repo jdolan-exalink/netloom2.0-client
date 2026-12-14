@@ -7,7 +7,7 @@ export function Settings() {
   const { snap, run, go, be } = useApp();
   const s = snap.settings;
   const save = (patch: Partial<S>) => run((b) => b.saveSettings({ ...s, ...patch }));
-  const os = { windows: "Windows", linux: "Linux", macos: "macOS" }[snap.platform] ?? snap.platform;
+  const os = { windows: "Windows", linux: "Linux", macos: "macOS", android: "Android" }[snap.platform] ?? snap.platform;
 
   return (
     <div className="flex h-full flex-col">

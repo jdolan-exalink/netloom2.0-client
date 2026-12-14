@@ -107,3 +107,38 @@ jobs:
       - name: Log del servicio
         if: failure()
         run: sudo journalctl -u netloom-helper --no-pager | tail -50
+
+  android:
+    name: APK Android (sin firmar)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 17
+      # El runner trae el SDK de Android (ANDROID_HOME) y varias NDK; Tauri pide NDK_HOME.
+      - name: NDK
+        run: echo "NDK_HOME=$ANDROID_NDK_LATEST_HOME" >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: android
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+      - run: npm ci
+        working-directory: app
+      # Debug: firmado solo con la clave de depuración que genera Gradle (no es la firma
+      # de release), así se puede instalar. Solo arm64, que es lo que usan los teléfonos.
+      - run: npx tauri android build --debug --apk --target aarch64 --ci
+        working-directory: app
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NetLoom-Android-apk-debug
+          path: app/src-tauri/gen/android/app/build/outputs/apk/**/*.apk
+          if-no-files-found: error

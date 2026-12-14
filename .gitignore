@@ -2,7 +2,8 @@ target/
 node_modules/
 app/dist/
 app/dist-preview/
-app/src-tauri/gen/
+# Esquemas que genera tauri-build. gen/android (proyecto Android de Tauri) sí se versiona.
+app/src-tauri/gen/schemas/
 
 # Binarios compilados (se publican como releases, no van al repo)
 releases/

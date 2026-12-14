@@ -198,13 +198,32 @@ pub async fn collect() -> Posture {
     }
     #[cfg(not(any(windows, target_os = "linux")))]
     {
-        Posture { os: if cfg!(target_os = "macos") { "macos".into() } else { "linux".into() }, ..Posture::default() }
+        Posture { os: other_os(std::env::consts::OS).into(), ..Posture::default() }
+    }
+}
+
+/// Nombre que entiende el servidor para un sistema sin colector propio.
+#[cfg_attr(any(windows, target_os = "linux"), allow(dead_code))]
+fn other_os(target_os: &str) -> &'static str {
+    match target_os {
+        "android" => "android",
+        "macos" => "macos",
+        "ios" => "ios",
+        _ => "linux",
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn systems_without_a_collector_report_their_own_name() {
+        assert_eq!(other_os("android"), "android");
+        assert_eq!(other_os("macos"), "macos");
+        assert_eq!(other_os("ios"), "ios");
+        assert_eq!(other_os("freebsd"), "linux");
+    }
 
     #[test]
     fn versions_keep_numbers_and_dots() {
