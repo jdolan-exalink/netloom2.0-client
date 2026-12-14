@@ -44,7 +44,7 @@ export function mockBackend(): Backend {
   let run = 0;
   let statsTimer: number | undefined;
   const listeners = new Set<(s: ConnState) => void>();
-  const logs: string[] = [`${ts()}  INFO [app] NETLoom 2.0.0 (vista previa en navegador)`];
+  const logs: string[] = [`${ts()}  INFO [app] NETLoom 2.1.0 (vista previa en navegador)`];
 
   const log = (lvl: string, msg: string) => logs.push(`${ts()}  ${lvl} ${msg}`);
   const set = (s: ConnState) => {
@@ -99,7 +99,7 @@ export function mockBackend(): Backend {
       tx += txRate;
       set({
         state: "connected", profile_id: p.id, profile_name: p.name, tunnel_ip: "100.79.0.6",
-        endpoint: "vpn.netloom.io:51820", since_unix: since, routes, full_tunnel: p.routing.full_tunnel, mtu: p.mtu_override ?? 1380, notes, rx_rate: rxRate, tx_rate: txRate,
+        endpoint: "vpn.netloom.io:51820", since_unix: since, routes, full_tunnel: p.routing.full_tunnel, mtu: p.mtu_override ?? 1380, notes, rx_rate: rxRate, tx_rate: txRate, server_version: "2.1.0", update_required: null,
         dns: ["100.79.0.1", "empresa.local"], revision: 5,
         mesh: { server_enabled: true, disabled_locally: !p.mesh, listen_port: p.mesh ? p.mesh_listen_port : null, links: links.map((l) => ({ ...l })) },
         stats: { rx_bytes: Math.round(rx), tx_bytes: Math.round(tx), last_handshake_secs: Math.floor((Date.now() / 1000 - since) % 120) },
@@ -121,7 +121,7 @@ export function mockBackend(): Backend {
 
   const snapshot = (): Snapshot => ({
     profiles: structuredClone(profiles), active_id: activeId, settings: { ...settings }, state,
-    version: "2.0.0", platform: "windows", demo: true,
+    version: "2.1.0", platform: "windows", demo: true,
   });
 
   const busy = () => !["disconnected", "failed"].includes(state.state);

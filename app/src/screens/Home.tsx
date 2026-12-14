@@ -290,6 +290,12 @@ function Footer() {
       <Line label="Salida" value={exit} title={c ? `${c.full_tunnel ? "Todo el tráfico" : `${c.routes.length} redes`} · MTU ${c.mtu}\n${c.routes.join("\n")}` : undefined} />
       <Line label="IP asignada" value={c?.tunnel_ip ?? "—"} />
       {c && c.dns.length > 0 && <Line label="DNS" value={c.dns.join(", ")} title={c.dns.join("\n")} />}
+      {c?.server_version && <Line label="Servidor" value={`NetLoom ${c.server_version}`} />}
+      {c?.update_required && (
+        <div className="my-1 rounded-xl bg-amber-50 px-3 py-2 text-[12px] text-amber-800 dark:bg-amber-400/10 dark:text-amber-200">
+          El servidor pide NetLoom {c.update_required} o más nuevo. Actualizá el cliente.
+        </div>
+      )}
       <div className="flex items-center justify-between py-2.5">
         <span className="text-[12px] text-slate-500 dark:text-slate-400">Tráfico</span>
         <span className="flex items-center gap-3 font-mono text-[13px] tabular-nums" title={c ? `Total: ↓ ${bytes(c.stats?.rx_bytes)}  ↑ ${bytes(c.stats?.tx_bytes)}` : undefined}>

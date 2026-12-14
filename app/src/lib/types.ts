@@ -68,6 +68,10 @@ export interface ConnectedInfo {
   dns: string[];
   revision: number;
   mesh: MeshInfo;
+  /** Versión del servidor (2.1 o más nuevo). */
+  server_version: string | null;
+  /** Versión mínima que pide el servidor, solo si este cliente quedó viejo. */
+  update_required: string | null;
 }
 
 export type LinkMode = "trying" | "direct" | "relayed";

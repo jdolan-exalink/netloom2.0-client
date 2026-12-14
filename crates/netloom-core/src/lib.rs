@@ -23,6 +23,7 @@ pub mod secret;
 pub mod secrets;
 pub mod store;
 pub mod tunnel;
+pub mod version;
 pub mod wgconf;
 
 pub use error::{Error, ErrorKind};

@@ -60,6 +60,20 @@ impl StatusReport {
     }
 }
 
+/// Datos públicos del servidor (`GET /settings`). Un servidor 2.0 no manda las versiones.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ClientSettings {
+    pub server_version: Option<String>,
+    pub min_client_version: Option<String>,
+}
+
+impl ClientSettings {
+    pub fn from_json(v: &Value) -> Self {
+        let s = |k: &str| v.get(k).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
+        Self { server_version: s("server_version"), min_client_version: s("min_client_version") }
+    }
+}
+
 /// Operaciones del servidor. Hay una implementación HTTP y otra falsa para tests.
 #[async_trait]
 pub trait ControlPlane: Send + Sync {
@@ -68,6 +82,11 @@ pub trait ControlPlane: Send + Sync {
     async fn delta(&self, session: &Session, since_revision: i64) -> Result<Delta>;
     async fn report_status(&self, session: &Session, report: &StatusReport) -> Result<()>;
     async fn disconnect(&self, session: &Session) -> Result<()>;
+
+    /// Versión del servidor y mínima de cliente. Sin autenticación.
+    async fn client_settings(&self) -> Result<ClientSettings> {
+        Ok(ClientSettings::default())
+    }
 
     // ── Mesh (NetLoom 2.0). Un servidor 1.x responde 404: se toma como "sin mesh". ──
     async fn mesh_candidates(&self, _s: &Session, _listen_port: u16, _endpoints: &[String]) -> Result<()> {
@@ -338,6 +357,16 @@ impl ControlPlane for HttpControlPlane {
         self.send(self.http.post(self.url("disconnect")).bearer_auth(s.access_token.expose()))
             .await
             .map(|_| ())
+    }
+
+    async fn client_settings(&self) -> Result<ClientSettings> {
+        let v: Value = self
+            .send(self.http.get(self.url("settings")))
+            .await?
+            .json()
+            .await
+            .map_err(|e| Error::new(ErrorKind::Server, format!("Respuesta de settings inválida: {e}")))?;
+        Ok(ClientSettings::from_json(&v))
     }
 }
 
