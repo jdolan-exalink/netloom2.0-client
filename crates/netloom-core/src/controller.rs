@@ -82,7 +82,7 @@ pub struct MeshInfo {
 pub enum ConnState {
     Disconnected,
     Connecting { profile_id: Uuid, step: ConnectStep, attempt: Option<u32> },
-    Connected(ConnectedInfo),
+    Connected(Box<ConnectedInfo>),
     Reconnecting { profile_id: Uuid, attempt: u32, retry_in_secs: u64, reason: String },
     Disconnecting,
     Failed { kind: ErrorKind, message: String, client_public_key: Option<String> },
@@ -379,7 +379,7 @@ impl Actor {
         let mut info = info;
         info.stats = Some(stats);
         info!("[connect] conectado: {} rutas, endpoint {}", info.routes.len(), info.endpoint);
-        self.set(ConnState::Connected(info.clone()));
+        self.set(ConnState::Connected(Box::new(info.clone())));
         let last_sample = Some((Instant::now(), stats.rx_bytes, stats.tx_bytes));
         let grace_until = Instant::now();
         let vpn_nets = cfg.allowed_ips.iter().chain(cfg.addresses.iter()).copied().collect();
@@ -534,7 +534,7 @@ impl Actor {
                     a.last_sample = Some((now, s.rx_bytes, s.tx_bytes));
                 }
                 a.info.stats = stats;
-                self.state.send_replace(ConnState::Connected(a.info.clone()));
+                self.state.send_replace(ConnState::Connected(Box::new(a.info.clone())));
             }
             return;
         }
@@ -649,7 +649,7 @@ impl Actor {
             a.mesh.forget();
             a.vpn_nets = cfg.allowed_ips.iter().chain(cfg.addresses.iter()).copied().collect();
             a.info = info;
-            self.state.send_replace(ConnState::Connected(a.info.clone()));
+            self.state.send_replace(ConnState::Connected(Box::new(a.info.clone())));
         }
         // Confirmación de la revisión aplicada y mesh de nuevo, sin esperar el latido.
         self.on_heartbeat().await;
@@ -770,7 +770,7 @@ impl Actor {
             }
         }
         a.info.mesh.links = a.mesh.view();
-        self.state.send_replace(ConnState::Connected(a.info.clone()));
+        self.state.send_replace(ConnState::Connected(Box::new(a.info.clone())));
         if plan.enabled {
             if let Err(e) = api.mesh_status(session, &direct, &relayed).await {
                 warn!("[mesh] estado: {e}");

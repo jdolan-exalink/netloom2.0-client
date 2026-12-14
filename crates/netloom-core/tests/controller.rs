@@ -232,7 +232,7 @@ async fn mesh_goes_direct_with_reachable_peer() {
     assert_eq!(b.mode, LinkMode::Trying);
     let peers = h.backend.mesh_peers();
     assert_eq!(peers[MESH_A], ("190.2.10.4:51821".to_string(), true), "con ruta /32: tráfico directo");
-    assert_eq!(peers[MESH_B].1, false, "sin ruta: el tráfico sigue por el hub");
+    assert!(!peers[MESH_B].1, "sin ruta: el tráfico sigue por el hub");
     // Candidatos: la IP de la LAN con el puerto fijo.
     assert_eq!(h.server.candidates.lock().unwrap()[0], (51821, vec!["192.168.70.20:51821".to_string()]));
     assert!(h.server.mesh_reports.lock().unwrap().iter().any(|(d, _)| d == &vec![11]));
