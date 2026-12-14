@@ -25,11 +25,12 @@ netloom2-client/
 | --- | --- |
 | API de clientes solo en `https://servidor:7772` con certificado autofirmado | Si el nodo no indica puerto se usa 7772. Huella SHA-256 fijada (botón para leerla). Nunca baja a HTTP solo |
 | Login con AD (`DOMINIO\usuario`) y `auth_method` | Selector «Automático / Dominio (AD) / Local» en el nodo |
-| Detecta el SO por el User-Agent | `NETLoom/2.0.0 (Windows NT 10.0)`, `(X11; Linux)`, `(Macintosh; Mac OS X)` |
+| Detecta el SO por el User-Agent | `NETLoom/2.1.0 (Windows NT 10.0)`, `(X11; Linux)`, `(Macintosh; Mac OS X)` |
 | 409 si hubo un latido hace menos de 30 s | Reintenta el login 3 veces cada 15 s; si sigue, avisa «sesión abierta en otro equipo» |
 | Revisiones por equipo: `config/delta?client_revision=N` y `applied_revision` en `/status` | Guarda la revisión solo después de aplicar (túnel + rutas + handshake) y la confirma en cada latido |
 | `dns` (IPs y dominios) por equipo o global | `DNS = ip, ip, dominio` en el túnel; también acepta `dns_domains` / `vpn_domain` si el servidor los manda. Se muestra en el pie |
 | Mesh: `/mesh/candidates`, `GET /mesh`, `/mesh/status` | Puerto UDP fijo (51821, configurable). Cada 10 s: candidatos → pares autorizados → prueba directa → reporte. Ver abajo |
+| `GET /settings` informa `server_version` y `min_client_version` (servidor 2.1) | Muestra la versión del servidor en el pie y avisa «Actualizá el cliente» si este quedó por debajo del mínimo. Conecta igual |
 
 ### Cómo funciona el mesh en el cliente
 

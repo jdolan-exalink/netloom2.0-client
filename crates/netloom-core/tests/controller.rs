@@ -2,7 +2,7 @@
 //! El tiempo de tokio está pausado, así que los timeouts de 30 s corren al instante.
 
 use async_trait::async_trait;
-use netloom_core::api::{ControlPlane, ControlPlaneFactory, Delta, Session, StatusReport, TunnelStatus};
+use netloom_core::api::{ClientSettings, ControlPlane, ControlPlaneFactory, Delta, Session, StatusReport, TunnelStatus};
 use netloom_core::mesh::{LinkMode, MeshPlan};
 use netloom_core::profile::AuthMethod;
 use netloom_core::controller::{self, ConnState, ControllerHandle, Deps, Timing};
@@ -33,6 +33,8 @@ struct FakeServer {
     mesh: Mutex<Option<Value>>,
     mesh_reports: Mutex<Vec<(Vec<i64>, Vec<i64>)>>,
     candidates: Mutex<Vec<(u16, Vec<String>)>>,
+    /// Lo que devuelve `GET /settings` (por defecto, un servidor 2.0 sin versiones).
+    settings: Mutex<ClientSettings>,
 }
 
 impl FakeServer {
@@ -97,6 +99,9 @@ impl ControlPlane for FakeServer {
     }
     async fn disconnect(&self, _s: &Session) -> netloom_core::error::Result<()> {
         Ok(())
+    }
+    async fn client_settings(&self) -> netloom_core::error::Result<ClientSettings> {
+        Ok(self.settings.lock().unwrap().clone())
     }
 }
 
@@ -346,4 +351,29 @@ async fn shutdown_tears_down_tunnel() {
     h.handle.shutdown(Duration::from_secs(30)).await;
     assert!(!h.backend.is_up());
     assert!(h.server.statuses.lock().unwrap().contains(&TunnelStatus::Disconnected));
+}
+
+#[tokio::test(start_paused = true)]
+async fn shows_server_version_and_asks_to_update_when_too_old() {
+    let h = harness("correcta");
+    *h.server.settings.lock().unwrap() =
+        ClientSettings { server_version: Some("9.0.0".into()), min_client_version: Some("9.0.0".into()) };
+    h.handle.connect();
+    let s = wait_for(&h.handle, connected, Duration::from_secs(60)).await;
+    let ConnState::Connected(info) = s else { unreachable!() };
+    assert_eq!(info.server_version.as_deref(), Some("9.0.0"));
+    assert_eq!(info.update_required.as_deref(), Some("9.0.0"), "conecta igual, pero avisa");
+    assert!(info.notes.iter().any(|n| n.contains("Actualizá")));
+}
+
+#[tokio::test(start_paused = true)]
+async fn no_update_notice_when_the_client_is_new_enough() {
+    let h = harness("correcta");
+    *h.server.settings.lock().unwrap() =
+        ClientSettings { server_version: Some("2.1.0".into()), min_client_version: Some("2.0.0".into()) };
+    h.handle.connect();
+    let s = wait_for(&h.handle, connected, Duration::from_secs(60)).await;
+    let ConnState::Connected(info) = s else { unreachable!() };
+    assert_eq!(info.server_version.as_deref(), Some("2.1.0"));
+    assert_eq!(info.update_required, None);
 }

@@ -64,6 +64,10 @@ pub struct ConnectedInfo {
     /// Revisión de configuración del servidor que está aplicada.
     pub revision: i64,
     pub mesh: MeshInfo,
+    /// Versión que informa el servidor (2.1 o más nuevo).
+    pub server_version: Option<String>,
+    /// Versión mínima que pide el servidor, solo si este cliente es más viejo.
+    pub update_required: Option<String>,
 }
 
 /// Estado del mesh para la UI.
@@ -86,6 +90,23 @@ pub enum ConnState {
     Reconnecting { profile_id: Uuid, attempt: u32, retry_in_secs: u64, reason: String },
     Disconnecting,
     Failed { kind: ErrorKind, message: String, client_public_key: Option<String> },
+}
+
+/// Anota la versión del servidor y, si este cliente quedó viejo, la mínima que pide.
+fn apply_versions(info: &mut ConnectedInfo, st: &crate::api::ClientSettings) {
+    info.server_version = st.server_version.clone();
+    info.update_required = st
+        .min_client_version
+        .clone()
+        .filter(|min| crate::version::is_older(crate::version::CLIENT_VERSION, min));
+    if let Some(min) = &info.update_required {
+        let note = format!(
+            "El servidor pide NetLoom {min} o más nuevo (este es {}). Actualizá el cliente.",
+            crate::version::CLIENT_VERSION
+        );
+        warn!("[version] {note}");
+        info.notes.push(note);
+    }
 }
 
 impl ConnState {
@@ -347,7 +368,11 @@ impl Actor {
             }
             other => other?,
         };
-        let (cfg, info) = self.build_config(&profile, &raw)?;
+        let (cfg, mut info) = self.build_config(&profile, &raw)?;
+        // Versión del servidor: no bloquea la conexión si no contesta.
+        if let Ok(Ok(st)) = tokio::time::timeout(Duration::from_secs(5), api.client_settings()).await {
+            apply_versions(&mut info, &st);
+        }
         let pk = Some(cfg.client_public_key());
         info!("[connect] clave pública del equipo: {}", pk.as_deref().unwrap_or(""));
 
@@ -376,7 +401,6 @@ impl Actor {
 
         // Configuración aplicada (túnel + rutas + handshake): recién ahora se confirma.
         let _ = self.deps.store.lock().unwrap().set_revision(profile.id, info.revision);
-        let mut info = info;
         info.stats = Some(stats);
         info!("[connect] conectado: {} rutas, endpoint {}", info.routes.len(), info.endpoint);
         self.set(ConnState::Connected(Box::new(info.clone())));
@@ -509,6 +533,8 @@ impl Actor {
                 listen_port: cfg.listen_port,
                 links: Vec::new(),
             },
+            server_version: None,
+            update_required: None,
         };
         Ok((cfg, info))
     }
@@ -629,6 +655,10 @@ impl Actor {
                 return;
             }
         };
+        if let Some(a) = &self.active {
+            info.server_version = a.info.server_version.clone();
+            info.update_required = a.info.update_required.clone();
+        }
         let changed = self.active.as_ref().is_some_and(|a| a.conf_text != cfg.to_conf());
         if !changed {
             return;
