@@ -124,12 +124,29 @@ pub fn wg_set_args(iface: &str, action: &MeshAction, psk_file: &str) -> Vec<Stri
     a
 }
 
-/// Escribe la clave del par para `wg set ... preshared-key <archivo>` en el directorio del
-/// túnel (solo el dueño puede leerlo). Sin clave el archivo queda vacío y `wg` la quita.
-pub fn write_psk_file(dir: &std::path::Path, key: Option<&crate::wgconf::WgKey>) -> std::io::Result<std::path::PathBuf> {
+/// Archivo con la clave del par para `wg set ... preshared-key <archivo>`, en el directorio
+/// del túnel (solo el dueño puede leerlo). Sin clave queda vacío y `wg` la quita. Se borra al
+/// soltarlo, también si `wg` falla o no arranca: la clave no queda en disco.
+pub struct PskFile(std::path::PathBuf);
+
+impl PskFile {
+    pub fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for PskFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+pub fn write_psk_file(dir: &std::path::Path, key: Option<&crate::wgconf::WgKey>) -> std::io::Result<PskFile> {
     use std::io::Write as _;
-    let path = dir.join("mesh.psk");
-    let _ = std::fs::remove_file(&path);
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    // Nombre propio en cada uso: nada que borrar antes (un antivirus puede tener el anterior abierto).
+    let name = format!("mesh-{}-{}.psk", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed));
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
@@ -137,11 +154,12 @@ pub fn write_psk_file(dir: &std::path::Path, key: Option<&crate::wgconf::WgKey>)
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
-    let mut f = opts.open(&path)?;
+    let file = PskFile(dir.join(name));
+    let mut f = opts.open(file.path())?;
     if let Some(k) = key {
-        writeln!(f, "{}", k.expose())?;
+        writeln!(f, "{}", k.expose())?; // si falla, `file` se suelta y se borra
     }
-    Ok(path)
+    Ok(file)
 }
 
 /// Backend adecuado para este sistema.
@@ -216,14 +234,26 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let key = crate::wgconf::WgKey::parse("k", "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=").unwrap();
         let f = write_psk_file(&dir, Some(&key)).unwrap();
-        assert_eq!(std::fs::read_to_string(&f).unwrap().trim(), key.expose());
+        let path = f.path().to_owned();
+        let text = std::fs::read_to_string(&path).unwrap();
         #[cfg(unix)]
-        {
+        let mode = {
             use std::os::unix::fs::PermissionsExt;
-            assert_eq!(std::fs::metadata(&f).unwrap().permissions().mode() & 0o777, 0o600);
-        }
-        let f = write_psk_file(&dir, None).unwrap();
-        assert_eq!(std::fs::read_to_string(&f).unwrap(), "");
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777
+        };
+        drop(f); // también si `wg` falla o no arranca: el guardián la borra
+        let gone = !path.exists();
+        let empty = write_psk_file(&dir, None).unwrap();
+        let empty_text = std::fs::read_to_string(empty.path()).unwrap();
+        let other = write_psk_file(&dir, None).unwrap();
+        let distinct = other.path() != empty.path();
+        drop((empty, other));
         std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(text.trim(), key.expose());
+        #[cfg(unix)]
+        assert_eq!(mode, 0o600);
+        assert!(gone, "la clave quedó en disco");
+        assert_eq!(empty_text, "");
+        assert!(distinct, "cada uso tiene su propio archivo");
     }
 }

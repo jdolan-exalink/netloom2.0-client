@@ -182,13 +182,11 @@ impl TunnelBackend for WindowsBackend {
             MeshAction::Probe { preshared_key, .. } => Some(write_psk_file(&self.tunnel_dir, preshared_key.as_ref())?),
             _ => None,
         };
-        let psk_arg = psk.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+        let psk_arg = psk.as_ref().map(|p| p.path().to_string_lossy().into_owned()).unwrap_or_default();
         let args = wg_set_args(INTERFACE, action, &psk_arg);
         let refs: Vec<&str> = args.iter().map(String::as_str).collect();
         let out = Self::run(&wg, &refs).await?;
-        if let Some(p) = &psk {
-            let _ = std::fs::remove_file(p); // wg ya la leyó
-        }
+        drop(psk); // wg ya la leyó; en los caminos de error se borra igual al salir
         if !out.status.success() {
             return Err(tool_error("wg set", &out));
         }

@@ -13,11 +13,13 @@ Lo más nuevo, primero.
   - El TLS de la app usa aws-lc-rs y ofrece primero el intercambio híbrido `X25519MLKEM768`
     (ML-KEM-768 + X25519), en los tres modos: verificación normal, certificado fijado y sin
     verificar. Probado contra un servidor que solo acepta ML-KEM (`tests/pq_tls.rs`).
-  - El latido declara `"capabilities": ["psk"]`: el servidor entrega una clave precompartida
-    de WireGuard para el túnel con el hub (`server.preshared_key`, que la app ya aplicaba).
+  - El latido declara `"capabilities": ["psk"]` (solo por HTTPS): el servidor entrega una clave
+    precompartida de WireGuard para el túnel con el hub (`server.preshared_key`, que la app ya
+    aplicaba).
   - Enlaces directos (mesh): la clave de cada par se aplica con `wg set … preshared-key
-    <archivo>`. El archivo es privado (0600), se borra al terminar y nunca va en la línea de
-    comandos. Si la clave del par cambia o se quita, el enlace se vuelve a probar.
+    <archivo>`. El archivo es privado (0600), tiene nombre propio, se borra siempre (también si
+    `wg` falla) y la clave nunca va en la línea de comandos. Si la clave del par cambia o se
+    quita, se aplica en el enlace; el próximo rekey de WireGuard (≤ 2 min) ya la usa.
 
 ## 2.1.0 (2026-12-14)
 

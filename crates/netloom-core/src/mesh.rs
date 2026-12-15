@@ -193,7 +193,8 @@ impl Mesh {
                 Some(st) => {
                     (st.mode == LinkMode::Relayed && now >= st.retry_at)
                         || st.peer.public_key != p.public_key
-                        // Clave del par nueva o quitada: ambos extremos re-prueban con la misma.
+                        // Clave del par nueva o quitada: se aplica con un Probe. Si había enlace
+                        // directo sigue en pie; el próximo rekey ya usa la clave nueva.
                         || st.peer.preshared_key != p.preshared_key
                 }
             };
@@ -364,7 +365,11 @@ mod tests {
         m.reconcile(&plan_with_psk(None), &hs(KA, 1005), 1010); // directo
         // El otro extremo pasó a soportar claves: ambos re-prueban con la clave nueva.
         let r = m.reconcile(&plan_with_psk(Some(PSK)), &hs(KA, 1005), 1020);
+        // Probe aplica la clave y la ruta directa sigue (la sesión vigente dura hasta el próximo
+        // rekey de WireGuard, ≤ 2 min; desde ahí el handshake ya usa la clave nueva).
+        assert_eq!(r.actions.len(), 2);
         assert_eq!(probe_key(&r.actions[0]).as_deref(), Some(PSK));
+        assert!(matches!(r.actions[1], MeshAction::Route { .. }));
         // Y si deja de soportarlas (app vieja), la clave se quita.
         let r = m.reconcile(&plan_with_psk(None), &hs(KA, 1005), 1030);
         assert_eq!(probe_key(&r.actions[0]), None);

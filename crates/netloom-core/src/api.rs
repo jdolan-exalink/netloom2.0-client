@@ -116,10 +116,12 @@ impl ControlPlaneFactory for HttpFactory {
 pub struct HttpControlPlane {
     base: String,
     http: reqwest::Client,
+    /// HTTPS (con X25519MLKEM768): solo así se piden claves precompartidas.
+    pq_tls: bool,
 }
 
 /// Cuerpo de `POST /status` (latido).
-fn status_body(peer: Value, r: &StatusReport) -> Value {
+fn status_body(peer: Value, r: &StatusReport, pq_tls: bool) -> Value {
     let status = match r.status {
         TunnelStatus::Connected => "connected",
         TunnelStatus::Disconnected => "disconnected",
@@ -128,8 +130,9 @@ fn status_body(peer: Value, r: &StatusReport) -> Value {
         "peer_id": peer,
         "tunnel_status": status,
         "last_handshake": Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
-        // Aplica claves precompartidas (hub y mesh) y su TLS ofrece X25519MLKEM768.
-        "capabilities": CAPABILITIES,
+        // Aplica claves precompartidas (hub y mesh) y su TLS ofrece X25519MLKEM768; por HTTP
+        // plano la clave viajaría en claro, así que no se pide.
+        "capabilities": if pq_tls { CAPABILITIES } else { &[] },
     });
     if let Some(rev) = r.applied_revision.filter(|r| *r > 0) {
         body["applied_revision"] = rev.into();
@@ -176,7 +179,9 @@ impl HttpControlPlane {
         let http = builder
             .build()
             .map_err(|e| Error::new(ErrorKind::Profile, format!("No se pudo crear el cliente HTTP: {e}")))?;
-        Ok(Self { base: profile.base_url.trim_end_matches('/').to_owned(), http })
+        let base = profile.base_url.trim_end_matches('/').to_owned();
+        let pq_tls = base.to_ascii_lowercase().starts_with("https://");
+        Ok(Self { base, http, pq_tls })
     }
 
     fn url(&self, path: &str) -> String {
@@ -343,7 +348,7 @@ impl ControlPlane for HttpControlPlane {
 
     async fn report_status(&self, s: &Session, r: &StatusReport) -> Result<()> {
         let Some(peer) = peer_id_value(s) else { return Ok(()) };
-        let body = status_body(peer, r);
+        let body = status_body(peer, r, self.pq_tls);
         self.send(self.http.post(self.url("status")).json(&body).bearer_auth(s.access_token.expose()))
             .await
             .map(|_| ())
@@ -513,9 +518,21 @@ mod tests {
     #[test]
     fn heartbeat_declares_preshared_key_support() {
         let r = StatusReport { status: TunnelStatus::Connected, applied_revision: Some(3), bytes_sent: None, bytes_received: None };
-        let body = status_body(json!(5), &r);
+        let body = status_body(json!(5), &r, true);
         assert_eq!(body["capabilities"], json!(["psk"]));
         assert_eq!(body["applied_revision"], json!(3));
+    }
+
+    #[test]
+    fn plain_http_does_not_declare_preshared_keys() {
+        // Sin TLS (post-cuántico) la clave viajaría en claro: no se pide.
+        let r = StatusReport { status: TunnelStatus::Connected, applied_revision: None, bytes_sent: None, bytes_received: None };
+        assert_eq!(status_body(json!(5), &r, false)["capabilities"], json!([]));
+        let mut p = Profile::new("x", "http://vpn.example.com", "u");
+        p.allow_plain_http = true;
+        assert!(!HttpControlPlane::new(&p.validated().unwrap()).unwrap().pq_tls);
+        let p = Profile::new("x", "https://vpn.example.com", "u").validated().unwrap();
+        assert!(HttpControlPlane::new(&p).unwrap().pq_tls);
     }
 }
 

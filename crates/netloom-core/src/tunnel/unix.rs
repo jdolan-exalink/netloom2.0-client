@@ -121,13 +121,11 @@ impl TunnelBackend for WgQuickBackend {
             MeshAction::Probe { preshared_key, .. } => Some(write_psk_file(&self.tunnel_dir, preshared_key.as_ref())?),
             _ => None,
         };
-        let psk_arg = psk.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+        let psk_arg = psk.as_ref().map(|p| p.path().to_string_lossy().into_owned()).unwrap_or_default();
         let args = wg_set_args(&self.real_interface(), action, &psk_arg);
         let refs: Vec<&str> = args.iter().map(String::as_str).collect();
         let out = Self::run("wg", &refs).await?;
-        if let Some(p) = &psk {
-            let _ = std::fs::remove_file(p); // wg ya la leyó
-        }
+        drop(psk); // wg ya la leyó; en los caminos de error se borra igual al salir
         if !out.status.success() {
             let err = String::from_utf8_lossy(&out.stderr);
             return Err(Error::new(ErrorKind::Tunnel, format!("wg set falló: {}", err.lines().last().unwrap_or(""))));
