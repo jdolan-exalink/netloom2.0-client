@@ -20,6 +20,13 @@ Lo más nuevo, primero.
     <archivo>`. El archivo es privado (0600), tiene nombre propio, se borra siempre (también si
     `wg` falla) y la clave nunca va en la línea de comandos. Si la clave del par cambia o se
     quita, se aplica en el enlace; el próximo rekey de WireGuard (≤ 2 min) ya la usa.
+- **Postura del equipo en el latido** (requisitos de seguridad y MDM/EDR del servidor; ver
+  `docs/CLIENT_API.md` «Device posture» y `docs/MDM-EDR.md` del servidor): sistema y versión,
+  nombre y número de serie del equipo. En Windows también BitLocker en la unidad del sistema,
+  antivirus (Security Center: prendido y firmas al día) y firewall de los perfiles de red en
+  uso. Se lee con PowerShell sin ventana cada 10 minutos, fuera del controlador; lo que no se
+  puede leer va como «sin dato». En Linux: kernel, nombre y serie (esta última, con permisos de
+  administrador).
 
 ## 2.1.0 (2026-12-14)
 

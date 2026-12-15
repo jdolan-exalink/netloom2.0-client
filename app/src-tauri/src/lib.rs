@@ -297,6 +297,7 @@ pub fn run() {
                     backend,
                     local_ips: Arc::new(netloom_core::routing::local_ips),
                     timing: Timing::default(),
+                    posture: netloom_core::posture::spawn_collector(),
                 })
             });
             let auto = store.lock().unwrap().settings().auto_connect;

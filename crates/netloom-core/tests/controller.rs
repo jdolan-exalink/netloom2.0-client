@@ -28,6 +28,7 @@ struct FakeServer {
     allowed: Mutex<Vec<String>>,
     statuses: Mutex<Vec<TunnelStatus>>,
     applied: Mutex<Vec<i64>>,
+    postures: Mutex<Vec<Option<String>>>,
     /// Cuántos logins más responder 409 (sesión activa).
     busy_logins: AtomicU32,
     mesh: Mutex<Option<Value>>,
@@ -75,6 +76,7 @@ impl ControlPlane for FakeServer {
     }
     async fn report_status(&self, _s: &Session, r: &StatusReport) -> netloom_core::error::Result<()> {
         self.statuses.lock().unwrap().push(r.status);
+        self.postures.lock().unwrap().push(r.posture.as_ref().and_then(|p| p.hostname.clone()));
         if let Some(rev) = r.applied_revision {
             self.applied.lock().unwrap().push(rev);
         }
@@ -138,6 +140,7 @@ fn harness(password: &str) -> Harness {
         backend: backend.clone(),
         local_ips: Arc::new(|| vec!["192.168.70.20".parse().unwrap()]),
         timing: Timing::default(),
+        posture: tokio::sync::watch::channel(Some(netloom_core::posture::linux_from("6.8.0", "ana-nb", None))).1,
     });
     Harness { handle, server, backend, secrets, store, _dir: dir }
 }
@@ -190,6 +193,16 @@ async fn heartbeat_every_10_seconds_with_applied_revision() {
     let applied = h.server.applied.lock().unwrap().clone();
     assert!(applied.len() >= 4, "latidos: {applied:?}");
     assert!(applied.iter().all(|r| *r == 4));
+}
+
+#[tokio::test(start_paused = true)]
+async fn heartbeat_carries_the_device_posture() {
+    let h = harness("correcta");
+    h.handle.connect();
+    wait_for(&h.handle, connected, Duration::from_secs(60)).await;
+    tokio::time::sleep(Duration::from_secs(12)).await;
+    let postures = h.server.postures.lock().unwrap().clone();
+    assert!(!postures.is_empty() && postures.iter().all(|p| p.as_deref() == Some("ana-nb")), "{postures:?}");
 }
 
 #[tokio::test(start_paused = true)]
