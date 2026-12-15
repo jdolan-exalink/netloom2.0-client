@@ -97,7 +97,7 @@ jobs:
       - name: Túnel real a través del servicio
         run: |
           cargo test -p netloom-core --test helper_live --locked --no-run
-          sg netloom -c "$(command -v cargo) test -p netloom-core --test helper_live --locked -- --ignored"
+          sg netloom -c "$(command -v cargo) test -p netloom-core --test helper_live --locked -- --ignored --test-threads=1"
       - name: Desinstalar baja el servicio
         run: |
           pkg=$(dpkg-deb -f target/release/bundle/deb/*.deb Package)

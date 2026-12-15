@@ -1,3 +1,5 @@
+//! Tests against the installed service. They share one real tunnel: run them with
+//! `-- --ignored --test-threads=1`, or one brings it down while another is measuring it.
 //! Against the installed service (Linux CI, after `apt install ./netloom*.deb`), as a user in
 //! the `netloom` group: `cargo test -p netloom-core --test helper_live -- --ignored`.
 #![cfg(target_os = "linux")]
