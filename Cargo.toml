@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/netloom-core", "app/src-tauri"]
+members = ["crates/netloom-core", "crates/netloom-helper", "app/src-tauri"]
 
 [workspace.package]
 version = "2.1.1"

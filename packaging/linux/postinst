@@ -1,0 +1,19 @@
+#!/bin/sh
+# NETLoom (.deb): the group that may use the VPN service, and the service itself.
+set -e
+getent group netloom >/dev/null || groupadd --system netloom
+# Whoever installed it (sudo apt / a graphical installer through pkexec) can use it. Others:
+#   sudo usermod -aG netloom <user>   and log out and in again.
+user="${SUDO_USER:-}"
+if [ -z "$user" ] && [ -n "${PKEXEC_UID:-}" ]; then
+  user=$(getent passwd "$PKEXEC_UID" | cut -d: -f1)
+fi
+if [ -n "$user" ] && [ "$user" != root ]; then
+  usermod -aG netloom "$user" || true
+fi
+if [ -d /run/systemd/system ]; then
+  systemctl daemon-reload
+  systemctl enable netloom-helper.service >/dev/null
+  systemctl restart netloom-helper.service
+fi
+exit 0

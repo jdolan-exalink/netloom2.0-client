@@ -8,6 +8,14 @@ Lo más nuevo, primero.
 ## 2.1.1 (2026-12-15)
 
 ### Agregado
+- **Linux** (paquete `.deb`). La app corre como el usuario y el túnel lo maneja `netloom-helper`,
+  un servicio de systemd que corre como root. Se hablan por un socket Unix
+  (`/run/netloom/helper.sock`, grupo `netloom`).
+  - El servicio vuelve a validar la config y las acciones del mesh, así que un usuario local no
+    puede inyectar comandos en el `.conf` de `wg-quick`.
+  - Al parar el servicio, el túnel baja.
+  - El mesh funciona igual que en Windows.
+  - Lo prueba la CI: instala el paquete y levanta un túnel real a través del servicio.
 - **Protección post-cuántica** (necesita servidor NetLoom con la función; ver `docs/POST-QUANTUM.md`
   del servidor):
   - El TLS de la app usa aws-lc-rs y ofrece primero el intercambio híbrido `X25519MLKEM768`
