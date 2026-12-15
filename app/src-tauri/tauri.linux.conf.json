@@ -1,0 +1,17 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "bundle": {
+    "linux": {
+      "deb": {
+        "depends": ["wireguard-tools", "iproute2"],
+        "files": {
+          "/usr/bin/netloom-helper": "../../target/release/netloom-helper",
+          "/usr/lib/systemd/system/netloom-helper.service": "../../packaging/linux/netloom-helper.service"
+        },
+        "postInstallScript": "../../packaging/linux/postinst",
+        "preRemoveScript": "../../packaging/linux/prerm",
+        "postRemoveScript": "../../packaging/linux/postrm"
+      }
+    }
+  }
+}

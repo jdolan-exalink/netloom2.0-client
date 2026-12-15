@@ -5,7 +5,7 @@ Se conecta al servidor NetLoom, baja la configuración de WireGuard de tu equipo
 y lo mantiene al día. También arma enlaces directos con otros equipos (mesh) cuando se puede.
 
 Está hecho en Rust (todo el núcleo, con tests) y Tauri 2 + React (la ventana). Hoy se usa en
-Windows; Linux y macOS están en camino (ver [Próximos pasos](#próximos-pasos)).
+Windows y en Linux (paquete `.deb`, ver [Linux](#linux)); macOS está en camino (ver [Próximos pasos](#próximos-pasos)).
 
 - Android: en desarrollo (ver plan)
 
@@ -154,6 +154,39 @@ npx tauri build --bundles nsis         # el .exe queda en target/release/bundle/
 El instalador pide permisos de administrador (UAC) e instala WireGuard si falta
 (`app/src-tauri/windows/hooks.nsh`).
 
+## Linux
+
+El paquete `.deb` (Ubuntu 22.04+, Debian 12+) instala la app y **`netloom-helper`**, un
+servicio chico de systemd que corre como root y es lo único que toca WireGuard (con
+`wg-quick`). La app corre como tu usuario y le habla por `/run/netloom/helper.sock` (0660,
+grupo `netloom`).
+
+```bash
+sudo apt install ./NETLoom_2.1.1_amd64.deb   # depende de wireguard-tools
+```
+
+- Quien instala queda en el grupo `netloom`. Hay que cerrar sesión y volver a entrar una vez.
+  Para otras personas: `sudo usermod -aG netloom <usuario>`.
+- **El servicio vuelve a validar todo lo que recibe** (claves, redes, DNS, endpoint) con las
+  mismas reglas que la config del servidor. Así nadie del grupo puede meter una línea
+  (`PostUp`…) en el `.conf` que `wg-quick` ejecuta como root.
+- **Una sola persona maneja el túnel a la vez.** Mientras está levantado, solo quien lo levantó
+  (o root) puede bajarlo, cambiarlo, tocar el mesh o leer su estado. El mesh nunca puede tocar
+  el enlace con el hub, y el puerto local tiene que ser 1024 o más.
+- **El servicio aguanta clientes lentos o en masa:** atiende hasta 32 conexiones, corta a quien
+  no manda nada en 10 s y limita el tamaño de cada lista.
+- **DNS:** si el sistema no tiene `resolvconf` (Ubuntu y Debian con systemd-resolved), el
+  servicio configura el DNS del túnel con `resolvectl`. Todas las consultas van por el túnel,
+  como hace `wg-quick`.
+- **Al parar o desinstalar el servicio**, baja el túnel. Diagnóstico:
+  `systemctl status netloom-helper` y `journalctl -u netloom-helper`.
+- **El mesh funciona igual que en Windows:** `wg set` sobre la misma interfaz, `netloom0`.
+- Si la app corre como root (desarrollo), usa `wg-quick` directamente, sin el servicio.
+
+Compilar: `cargo build --release -p netloom-helper` y después, en `app/`,
+`npx tauri build --bundles deb`. Hacen falta las dependencias de Tauri para Linux
+(`libwebkit2gtk-4.1-dev` y compañía).
+
 ## CI
 
 `.github/workflows/ci.yml` corre en cada PR y en cada push a `main`:
@@ -162,6 +195,13 @@ El instalador pide permisos de administrador (UAC) e instala WireGuard si falta
 2. **Interfaz:** `npm ci` y `npm run build` (Linux).
 3. **Instalador Windows:** si los dos anteriores pasan, baja WireGuard, arma el instalador NSIS
    y lo deja como artefacto (`NetLoom-Windows-instalador`).
+4. **Paquete Linux:** arma el `.deb` (artefacto `NetLoom-Linux-deb`) y lo instala en el runner.
+   Después:
+   - comprueba el servicio y el grupo;
+   - como usuario normal, levanta un túnel WireGuard real a través del servicio, con mesh, y
+     lo baja (`tests/helper_live.rs`);
+   - comprueba que una config falsificada no ejecuta nada;
+   - desinstala el paquete.
 
 ## Cómo se versiona
 
@@ -188,10 +228,9 @@ El instalador pide permisos de administrador (UAC) e instala WireGuard si falta
 
 Linux y macOS:
 
-1. Backend `unix.rs`: ya existe con `wg-quick`. Falta probarlo y mover la parte
-   privilegiada a un servicio chico (systemd / launchd) para que la interfaz corra sin root.
+1. macOS: el mismo servicio con launchd (Linux ya lo tiene: `netloom-helper`).
 2. Inicio con el sistema: `tauri-plugin-autostart`.
-3. Instaladores: `.deb`/AppImage y `.dmg` firmado (ya están en `tauri.conf.json`).
+3. Instaladores: `.dmg` firmado; AppImage o Flatpak para Linux (no pueden instalar el servicio).
 4. Kill switch opcional en túnel completo (WFP en Windows, nftables en Linux, pf en macOS).
 
 Del lado del servidor 2.1: usar `/refresh`, claves de alta, rotación de claves, STUN y relay

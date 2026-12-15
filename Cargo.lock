@@ -2364,6 +2364,7 @@ dependencies = [
  "if-addrs",
  "ipnet",
  "keyring",
+ "libc",
  "reqwest 0.12.28",
  "rustls",
  "serde",
@@ -2377,6 +2378,15 @@ dependencies = [
  "uuid",
  "x25519-dalek",
  "zeroize",
+]
+
+[[package]]
+name = "netloom-helper"
+version = "2.1.1"
+dependencies = [
+ "libc",
+ "netloom-core",
+ "tokio",
 ]
 
 [[package]]

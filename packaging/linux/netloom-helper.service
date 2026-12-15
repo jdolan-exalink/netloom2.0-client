@@ -1,0 +1,25 @@
+[Unit]
+Description=NETLoom VPN: servicio del túnel WireGuard
+Documentation=https://github.com/jdolan-exalink/netloom2.0-client
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/netloom-helper
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+# yes, not full: resolvconf (openresolv) writes /etc/resolv.conf
+ProtectSystem=yes
+# no: wg-quick sets src_valid_mark for full tunnel
+ProtectKernelTunables=no
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6
+LockPersonality=yes
+LimitNOFILE=4096
+
+[Install]
+WantedBy=multi-user.target

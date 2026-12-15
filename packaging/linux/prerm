@@ -1,0 +1,7 @@
+#!/bin/sh
+# Stopping the service brings the tunnel down (netloom-helper does it on SIGTERM).
+set -e
+if [ -d /run/systemd/system ] && [ "$1" = remove ]; then
+  systemctl disable --now netloom-helper.service >/dev/null 2>&1 || true
+fi
+exit 0

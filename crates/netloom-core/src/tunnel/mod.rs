@@ -7,6 +7,8 @@ use async_trait::async_trait;
 use serde::Serialize;
 use std::collections::HashMap;
 
+#[cfg(unix)]
+pub mod helper;
 pub mod mock;
 #[cfg(unix)]
 pub mod unix;
@@ -168,9 +170,26 @@ pub fn platform_backend(tunnel_dir: std::path::PathBuf) -> Box<dyn TunnelBackend
     {
         Box::new(windows::WindowsBackend::new(tunnel_dir))
     }
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        let root = unsafe { libc::geteuid() } == 0;
+        linux_backend(root, tunnel_dir)
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
     {
         Box::new(unix::WgQuickBackend::new(tunnel_dir))
+    }
+}
+
+/// Linux: the app runs as the user and asks the root service (`netloom-helper`); run as root
+/// (development, servers) it drives wg-quick itself.
+#[cfg(target_os = "linux")]
+pub fn linux_backend(root: bool, tunnel_dir: std::path::PathBuf) -> Box<dyn TunnelBackend> {
+    if root {
+        Box::new(unix::WgQuickBackend::new(tunnel_dir))
+    } else {
+        Box::new(helper::HelperBackend::new(helper::SOCKET.into()))
     }
 }
 
@@ -184,6 +203,14 @@ pub(crate) fn now_unix() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn on_linux_the_app_goes_through_the_helper_unless_it_is_root() {
+        let dir = std::path::PathBuf::from("/tmp/x");
+        assert!(linux_backend(false, dir.clone()).describe().contains("netloom-helper"));
+        assert_eq!(linux_backend(true, dir).describe(), "wg-quick");
+    }
 
     #[test]
     fn parses_dump() {

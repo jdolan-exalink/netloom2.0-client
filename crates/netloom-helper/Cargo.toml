@@ -1,0 +1,13 @@
+[package]
+name = "netloom-helper"
+description = "NETLoom en Linux: servicio privilegiado (systemd) que maneja WireGuard para la app."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+libc = "0.2"
+netloom-core.workspace = true
+tokio = { workspace = true, features = ["net", "signal"] }
