@@ -99,8 +99,10 @@ jobs:
           sg netloom -c "$(command -v cargo) test -p netloom-core --test helper_live --locked -- --ignored"
       - name: Desinstalar baja el servicio
         run: |
-          sudo apt-get -qq remove -y netloom
-          ! systemctl is-active netloom-helper
+          pkg=$(dpkg-deb -f target/release/bundle/deb/*.deb Package)
+          sudo apt-get -qq remove -y "$pkg"
+          if systemctl is-active --quiet netloom-helper; then echo "el servicio sigue activo"; exit 1; fi
+          if ip link show netloom0 2>/dev/null; then echo "quedó la interfaz"; exit 1; fi
       - name: Log del servicio
         if: failure()
         run: sudo journalctl -u netloom-helper --no-pager | tail -50
