@@ -161,6 +161,8 @@ pub struct Deps {
     pub backend: Arc<dyn TunnelBackend>,
     pub local_ips: LocalIps,
     pub timing: Timing,
+    /// Última postura leída del equipo ([`crate::posture::spawn_collector`]); va en cada latido.
+    pub posture: watch::Receiver<Option<crate::posture::Posture>>,
 }
 
 /// Lo que la UI usa para hablar con el actor.
@@ -709,6 +711,7 @@ impl Actor {
             applied_revision: Some(revision),
             bytes_sent: stats.map(|s| s.tx_bytes),
             bytes_received: stats.map(|s| s.rx_bytes),
+            posture: self.deps.posture.borrow().clone(),
         };
         if let Err(e) = api.report_status(&session, &report).await {
             if e.kind == ErrorKind::Auth {

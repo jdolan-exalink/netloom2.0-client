@@ -44,7 +44,7 @@ pub enum TunnelStatus {
 }
 
 /// Latido que se manda a `POST /status`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StatusReport {
     pub status: TunnelStatus,
     /// Revisión de configuración que quedó aplicada (WireGuard + rutas). NetLoom 2.0 la usa
@@ -52,11 +52,13 @@ pub struct StatusReport {
     pub applied_revision: Option<i64>,
     pub bytes_sent: Option<u64>,
     pub bytes_received: Option<u64>,
+    /// Postura del equipo (cifrado, antivirus, firewall, nombre y número de serie).
+    pub posture: Option<crate::posture::Posture>,
 }
 
 impl StatusReport {
     pub fn new(status: TunnelStatus) -> Self {
-        Self { status, applied_revision: None, bytes_sent: None, bytes_received: None }
+        Self { status, applied_revision: None, bytes_sent: None, bytes_received: None, posture: None }
     }
 }
 
@@ -142,6 +144,9 @@ fn status_body(peer: Value, r: &StatusReport, pq_tls: bool) -> Value {
     }
     if let Some(b) = r.bytes_received {
         body["bytes_received"] = b.into();
+    }
+    if let Some(p) = &r.posture {
+        body["posture"] = serde_json::to_value(p).unwrap_or(Value::Null);
     }
     body
 }
@@ -517,16 +522,28 @@ mod tests {
 
     #[test]
     fn heartbeat_declares_preshared_key_support() {
-        let r = StatusReport { status: TunnelStatus::Connected, applied_revision: Some(3), bytes_sent: None, bytes_received: None };
+        let r = StatusReport { status: TunnelStatus::Connected, applied_revision: Some(3), bytes_sent: None, bytes_received: None, posture: None };
         let body = status_body(json!(5), &r, true);
         assert_eq!(body["capabilities"], json!(["psk"]));
         assert_eq!(body["applied_revision"], json!(3));
     }
 
     #[test]
+    fn heartbeat_carries_the_posture_when_known() {
+        let p = crate::posture::linux_from("6.8.0", "ana-nb", Some("PF1"));
+        let r = StatusReport { status: TunnelStatus::Connected, applied_revision: None, bytes_sent: None, bytes_received: None, posture: Some(p) };
+        let body = status_body(json!(5), &r, true);
+        assert_eq!(body["posture"]["hostname"], json!("ana-nb"));
+        assert_eq!(body["posture"]["serial_number"], json!("PF1"));
+        assert_eq!(body["posture"]["disk_encrypted"], Value::Null);
+        let r = StatusReport { posture: None, ..r };
+        assert!(status_body(json!(5), &r, true).get("posture").is_none());
+    }
+
+    #[test]
     fn plain_http_does_not_declare_preshared_keys() {
         // Sin TLS (post-cuántico) la clave viajaría en claro: no se pide.
-        let r = StatusReport { status: TunnelStatus::Connected, applied_revision: None, bytes_sent: None, bytes_received: None };
+        let r = StatusReport { status: TunnelStatus::Connected, applied_revision: None, bytes_sent: None, bytes_received: None, posture: None };
         assert_eq!(status_body(json!(5), &r, false)["capabilities"], json!([]));
         let mut p = Profile::new("x", "http://vpn.example.com", "u");
         p.allow_plain_http = true;

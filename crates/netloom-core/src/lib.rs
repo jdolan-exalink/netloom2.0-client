@@ -16,6 +16,7 @@ pub mod api;
 pub mod controller;
 pub mod error;
 pub mod mesh;
+pub mod posture;
 pub mod paths;
 pub mod profile;
 pub mod routing;
