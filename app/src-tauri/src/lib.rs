@@ -1,5 +1,9 @@
 //! Capa de escritorio: expone el núcleo a la UI mediante comandos Tauri, maneja
 //! la bandeja del sistema y el ciclo de vida. No contiene lógica de VPN.
+//!
+//! En Android (prueba de concepto) es la misma app sin bandeja: el túnel lo levanta
+//! el plugin `netloom-vpn` (Kotlin + VpnService) y los secretos van a un archivo
+//! privado provisorio. Ver `docs/ANDROID.md`.
 
 mod autostart;
 mod logging;
@@ -9,16 +13,20 @@ use netloom_core::controller::{self, ConnState, ControllerHandle, Deps, Timing};
 use netloom_core::paths::AppPaths;
 use netloom_core::profile::{Profile, Settings};
 use netloom_core::secret::Secret;
-use netloom_core::secrets::{KeyringStore, MemoryStore, SecretKind, SecretStore};
+use netloom_core::secrets::{MemoryStore, SecretKind, SecretStore};
 use netloom_core::store::Store;
-use netloom_core::tunnel::{self, mock::MockBackend, TunnelBackend};
+use netloom_core::tunnel::{mock::MockBackend, TunnelBackend};
 use netloom_core::{Error, ErrorKind};
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+#[cfg(desktop)]
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+#[cfg(desktop)]
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
+#[cfg(desktop)]
+use tauri::WindowEvent;
+use tauri::{AppHandle, Emitter, Manager, State};
 use uuid::Uuid;
 
 struct AppState {
@@ -177,6 +185,7 @@ async fn shutdown_and_exit(app: AppHandle) {
     app.exit(0);
 }
 
+#[cfg(desktop)]
 fn show_main(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.unminimize();
@@ -185,6 +194,7 @@ fn show_main(app: &AppHandle) {
     }
 }
 
+#[cfg(desktop)]
 fn state_label(s: &ConnState) -> (&'static str, &'static str) {
     match s {
         ConnState::Connected(_) => ("NETLoom: protegido", "Desconectar"),
@@ -196,6 +206,7 @@ fn state_label(s: &ConnState) -> (&'static str, &'static str) {
     }
 }
 
+#[cfg(desktop)]
 fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     let toggle = MenuItem::with_id(app, "toggle", "Conectar", true, None::<&str>)?;
     let show = MenuItem::with_id(app, "show", "Abrir NETLoom", true, None::<&str>)?;
@@ -257,6 +268,90 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     Ok(())
 }
 
+/// Sin bandeja (Android): solo se reenvía el estado del actor a la UI.
+#[cfg(mobile)]
+fn forward_state(app: &AppHandle) {
+    let mut rx = app.state::<AppState>().ctl.subscribe();
+    let app2 = app.clone();
+    tauri::async_runtime::spawn(async move {
+        loop {
+            let s = rx.borrow_and_update().clone();
+            let _ = app2.emit("conn-state", &s);
+            if rx.changed().await.is_err() {
+                break;
+            }
+        }
+    });
+}
+
+/// Todo lo que el actor necesita, ya armado.
+struct Core {
+    paths: AppPaths,
+    store: Arc<Mutex<Store>>,
+    secrets: Arc<dyn SecretStore>,
+    api: Arc<dyn ControlPlaneFactory>,
+    backend: Arc<dyn TunnelBackend>,
+    log_guard: Option<tracing_appender::non_blocking::WorkerGuard>,
+}
+
+/// Carpetas, logs, nodos, secretos y backend. `real_secrets` y `real_backend` dan las
+/// implementaciones de la plataforma (no se usan en el modo demo).
+fn init_core(
+    paths: AppPaths,
+    demo: bool,
+    real_secrets: impl FnOnce(&AppPaths) -> Arc<dyn SecretStore>,
+    real_backend: impl FnOnce(&AppPaths) -> Arc<dyn TunnelBackend>,
+) -> Core {
+    paths.ensure().expect("crear carpetas de la app");
+    let log_guard = logging::init(&paths.log_dir);
+    tracing::info!("[app] NETLoom {} en {}{}", env!("CARGO_PKG_VERSION"), std::env::consts::OS, if demo { " (demo)" } else { "" });
+
+    let store = Arc::new(Mutex::new(Store::open(&paths.config_dir).expect("abrir configuración")));
+    let secrets: Arc<dyn SecretStore> = if demo { Arc::new(MemoryStore::default()) } else { real_secrets(&paths) };
+    let api: Arc<dyn ControlPlaneFactory> = if demo { Arc::new(api::demo::DemoFactory) } else { Arc::new(HttpFactory) };
+    let backend: Arc<dyn TunnelBackend> = if demo {
+        let mock = MockBackend::default();
+        // En el demo, un equipo del mesh "responde" el enlace directo y el otro queda por el hub.
+        mock.mesh_reachable.lock().unwrap().push(api::demo::DEMO_MESH_DIRECT.into());
+        Arc::new(mock)
+    } else {
+        real_backend(&paths)
+    };
+
+    if demo {
+        seed_demo(&store, &secrets);
+    }
+    Core { paths, store, secrets, api, backend, log_guard }
+}
+
+/// Arranca el actor y lo deja como estado de la app.
+fn start(app: &tauri::App, core: Core, demo: bool) -> tauri::Result<()> {
+    let Core { paths, store, secrets, api, backend, .. } = core;
+    // El actor vive en el runtime de Tauri.
+    let ctl = tauri::async_runtime::block_on(async {
+        controller::spawn(Deps {
+            store: store.clone(),
+            secrets: secrets.clone(),
+            api,
+            backend,
+            local_ips: Arc::new(netloom_core::routing::local_ips),
+            timing: Timing::default(),
+            posture: netloom_core::posture::spawn_collector(),
+        })
+    });
+    let auto = store.lock().unwrap().settings().auto_connect;
+    app.manage(AppState { store, secrets, ctl: ctl.clone(), paths, demo });
+    #[cfg(desktop)]
+    setup_tray(app.handle())?;
+    #[cfg(mobile)]
+    forward_state(app.handle());
+    if auto {
+        ctl.connect();
+    }
+    Ok(())
+}
+
+#[cfg(desktop)]
 pub fn run() {
     let demo = std::env::var("NETLOOM_DEMO").is_ok_and(|v| v == "1");
     // El modo demo usa una carpeta temporal para no tocar la configuración real.
@@ -265,47 +360,18 @@ pub fn run() {
     } else {
         AppPaths::discover().expect("carpetas de la app")
     };
-    paths.ensure().expect("crear carpetas de la app");
-    let _log_guard = logging::init(&paths.log_dir);
-    tracing::info!("[app] NETLoom {} en {}{}", env!("CARGO_PKG_VERSION"), std::env::consts::OS, if demo { " (demo)" } else { "" });
-
-    let store = Arc::new(Mutex::new(Store::open(&paths.config_dir).expect("abrir configuración")));
-    let secrets: Arc<dyn SecretStore> = if demo { Arc::new(MemoryStore::default()) } else { Arc::new(KeyringStore) };
-    let api: Arc<dyn ControlPlaneFactory> = if demo { Arc::new(api::demo::DemoFactory) } else { Arc::new(HttpFactory) };
-    let backend: Arc<dyn TunnelBackend> = if demo {
-        let mock = MockBackend::default();
-        // En el demo, un equipo del mesh "responde" el enlace directo y el otro queda por el hub.
-        mock.mesh_reachable.lock().unwrap().push(api::demo::DEMO_MESH_DIRECT.into());
-        Arc::new(mock)
-    } else {
-        Arc::from(tunnel::platform_backend(paths.tunnel_dir.clone()))
-    };
-
-    if demo {
-        seed_demo(&store, &secrets);
-    }
+    let mut core = init_core(
+        paths,
+        demo,
+        |_| Arc::new(netloom_core::secrets::KeyringStore),
+        |p| Arc::from(netloom_core::tunnel::platform_backend(p.tunnel_dir.clone())),
+    );
+    let _log_guard = core.log_guard.take();
 
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| show_main(app)))
         .setup(move |app| {
-            // El actor vive en el runtime de Tauri.
-            let ctl = tauri::async_runtime::block_on(async {
-                controller::spawn(Deps {
-                    store: store.clone(),
-                    secrets: secrets.clone(),
-                    api,
-                    backend,
-                    local_ips: Arc::new(netloom_core::routing::local_ips),
-                    timing: Timing::default(),
-                    posture: netloom_core::posture::spawn_collector(),
-                })
-            });
-            let auto = store.lock().unwrap().settings().auto_connect;
-            app.manage(AppState { store, secrets, ctl: ctl.clone(), paths, demo });
-            setup_tray(app.handle())?;
-            if auto {
-                ctl.connect();
-            }
+            start(app, core, demo)?;
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -315,30 +381,63 @@ pub fn run() {
                 let _ = window.hide();
             }
         })
-        .invoke_handler(tauri::generate_handler![
-            get_snapshot,
-            save_profile,
-            delete_profile,
-            set_active,
-            connect,
-            disconnect,
-            save_settings,
-            probe_fingerprint,
-            read_logs,
-            quit,
-        ])
+        .invoke_handler(handlers())
         .build(tauri::generate_context!())
         .expect("error al construir la app")
-        .run(|app, event| {
-            if let tauri::RunEvent::ExitRequested { api, code, .. } = event {
-                // Salida no pedida por nosotros (p. ej. cierre de sesión): bajar el túnel primero.
-                if code.is_none() {
-                    api.prevent_exit();
-                    let app = app.clone();
-                    tauri::async_runtime::spawn(shutdown_and_exit(app));
-                }
-            }
-        });
+        .run(on_run_event);
+}
+
+/// Android: las carpetas salen de la app (`/data/data/<id>/files`) y el túnel del plugin.
+#[cfg(mobile)]
+#[tauri::mobile_entry_point]
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_netloom_vpn::init())
+        .setup(|app| {
+            let root = app.path().app_data_dir()?;
+            let bridge = tauri_plugin_netloom_vpn::bridge(app.handle());
+            let mut core = init_core(
+                AppPaths::under(root),
+                false,
+                // PROVISORIO: archivo privado de la app hasta que llegue Android Keystore.
+                |p| Arc::new(netloom_core::secrets::FileStore::new(&p.config_dir)),
+                move |_| Arc::new(netloom_core::tunnel::android::AndroidBackend::new(bridge)),
+            );
+            // Los logs se escriben mientras viva el proceso.
+            std::mem::forget(core.log_guard.take());
+            start(app, core, false)?;
+            Ok(())
+        })
+        .invoke_handler(handlers())
+        .build(tauri::generate_context!())
+        .expect("error al construir la app")
+        .run(on_run_event);
+}
+
+fn handlers() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static {
+    tauri::generate_handler![
+        get_snapshot,
+        save_profile,
+        delete_profile,
+        set_active,
+        connect,
+        disconnect,
+        save_settings,
+        probe_fingerprint,
+        read_logs,
+        quit,
+    ]
+}
+
+fn on_run_event(app: &AppHandle, event: tauri::RunEvent) {
+    if let tauri::RunEvent::ExitRequested { api, code, .. } = event {
+        // Salida no pedida por nosotros (p. ej. cierre de sesión): bajar el túnel primero.
+        if code.is_none() {
+            api.prevent_exit();
+            let app = app.clone();
+            tauri::async_runtime::spawn(shutdown_and_exit(app));
+        }
+    }
 }
 
 fn seed_demo(store: &Arc<Mutex<Store>>, secrets: &Arc<dyn SecretStore>) {

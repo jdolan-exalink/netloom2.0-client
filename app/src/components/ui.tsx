@@ -50,6 +50,8 @@ export function TitleBar() {
           </span>
         )}
       </div>
+      {/* En Android no hay ventana que minimizar ni bandeja: el sistema maneja la app. */}
+      {snap.platform !== "android" && (
       <div className="flex items-center">
         <IconButton label="Minimizar" onClick={() => be.window.minimize()}>
           <Minus size={16} />
@@ -58,6 +60,7 @@ export function TitleBar() {
           <X size={16} />
         </IconButton>
       </div>
+      )}
     </header>
   );
 }

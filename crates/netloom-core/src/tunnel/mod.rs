@@ -7,10 +7,12 @@ use async_trait::async_trait;
 use serde::Serialize;
 use std::collections::HashMap;
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "android")))]
 pub mod helper;
+#[cfg(any(target_os = "android", test))]
+pub mod android;
 pub mod mock;
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "android")))]
 pub mod unix;
 #[cfg(windows)]
 pub mod windows;
@@ -164,7 +166,9 @@ pub fn write_psk_file(dir: &std::path::Path, key: Option<&crate::wgconf::WgKey>)
     Ok(file)
 }
 
-/// Backend adecuado para este sistema.
+/// Backend adecuado para este sistema. En Android no hay uno "de sistema": la app arma
+/// un [`android::AndroidBackend`] con el puente al plugin Kotlin.
+#[cfg(not(target_os = "android"))]
 pub fn platform_backend(tunnel_dir: std::path::PathBuf) -> Box<dyn TunnelBackend> {
     #[cfg(windows)]
     {

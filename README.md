@@ -74,6 +74,8 @@ netloom2.0-client/
 └── scripts/fetch-wireguard.ps1   Baja el MSI oficial de WireGuard y verifica la firma
 ```
 
+Android (prueba de concepto): ver [docs/ANDROID.md](docs/ANDROID.md).
+
 ## Servidor y cliente, punto por punto
 
 | Servidor | Cliente |

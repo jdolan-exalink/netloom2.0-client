@@ -1,0 +1,18 @@
+[package]
+name = "tauri-plugin-netloom-vpn"
+description = "NETLoom: plugin móvil (Android) que levanta el túnel WireGuard con VpnService + GoBackend"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+links = "tauri-plugin-netloom-vpn"
+
+[dependencies]
+netloom-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tauri = "2"
+
+[build-dependencies]
+tauri-plugin = { version = "2", features = ["build"] }

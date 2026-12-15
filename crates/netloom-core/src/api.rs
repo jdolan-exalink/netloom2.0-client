@@ -224,6 +224,8 @@ pub fn user_agent() -> String {
     let os = match std::env::consts::OS {
         "windows" => "Windows NT 10.0",
         "macos" => "Macintosh; Mac OS X",
+        // Igual que los navegadores de Android: el servidor lo registra como Linux.
+        "android" => "Linux; Android",
         _ => "X11; Linux",
     };
     format!("NETLoom/{} ({os})", env!("CARGO_PKG_VERSION"))
