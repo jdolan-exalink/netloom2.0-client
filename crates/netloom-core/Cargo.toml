@@ -16,8 +16,9 @@ hex = "0.4"
 if-addrs = "0.13"
 ipnet = { version = "2", features = ["serde"] }
 keyring = { version = "3", features = ["apple-native", "windows-native", "linux-native"] }
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "rustls-tls-native-roots"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "logging", "tls12"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-native-roots-no-provider"] }
+# aws-lc-rs + prefer-post-quantum: TLS 1.3 offers X25519MLKEM768 first (docs: POST-QUANTUM in NetLoom 2.0).
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "logging", "tls12"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.10"

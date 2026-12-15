@@ -44,7 +44,7 @@ export function mockBackend(): Backend {
   let run = 0;
   let statsTimer: number | undefined;
   const listeners = new Set<(s: ConnState) => void>();
-  const logs: string[] = [`${ts()}  INFO [app] NETLoom 2.1.0 (vista previa en navegador)`];
+  const logs: string[] = [`${ts()}  INFO [app] NETLoom 2.1.1 (vista previa en navegador)`];
 
   const log = (lvl: string, msg: string) => logs.push(`${ts()}  ${lvl} ${msg}`);
   const set = (s: ConnState) => {
@@ -121,7 +121,7 @@ export function mockBackend(): Backend {
 
   const snapshot = (): Snapshot => ({
     profiles: structuredClone(profiles), active_id: activeId, settings: { ...settings }, state,
-    version: "2.1.0", platform: "windows", demo: true,
+    version: "2.1.1", platform: "windows", demo: true,
   });
 
   const busy = () => !["disconnected", "failed"].includes(state.state);

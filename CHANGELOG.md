@@ -5,6 +5,20 @@ MAYOR.MENOR iguales y el patch libre en cada repo; cada release lleva el mismo t
 repos ([changelog del servidor](https://github.com/jdolan-exalink/netloom2.0/blob/main/CHANGELOG.md)).
 Lo más nuevo, primero.
 
+## 2.1.1 (2026-12-15)
+
+### Agregado
+- **Protección post-cuántica** (necesita servidor NetLoom con la función; ver `docs/POST-QUANTUM.md`
+  del servidor):
+  - El TLS de la app usa aws-lc-rs y ofrece primero el intercambio híbrido `X25519MLKEM768`
+    (ML-KEM-768 + X25519), en los tres modos: verificación normal, certificado fijado y sin
+    verificar. Probado contra un servidor que solo acepta ML-KEM (`tests/pq_tls.rs`).
+  - El latido declara `"capabilities": ["psk"]`: el servidor entrega una clave precompartida
+    de WireGuard para el túnel con el hub (`server.preshared_key`, que la app ya aplicaba).
+  - Enlaces directos (mesh): la clave de cada par se aplica con `wg set … preshared-key
+    <archivo>`. El archivo es privado (0600), se borra al terminar y nunca va en la línea de
+    comandos. Si la clave del par cambia o se quita, el enlace se vuelve a probar.
+
 ## 2.1.0 (2026-12-14)
 
 ### Agregado

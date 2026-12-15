@@ -2,7 +2,7 @@
 //! Requiere privilegios de root; el plan es mover esto a un servicio privilegiado
 //! pequeño (systemd / launchd) y que la UI corra como usuario normal.
 
-use super::{now_unix, parse_dump_peers, parse_wg_dump, wg_set_args, TunnelBackend, TunnelStats, INTERFACE};
+use super::{now_unix, parse_dump_peers, parse_wg_dump, wg_set_args, write_psk_file, TunnelBackend, TunnelStats, INTERFACE};
 use crate::mesh::MeshAction;
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -117,9 +117,17 @@ impl TunnelBackend for WgQuickBackend {
     }
 
     async fn apply_mesh(&self, action: &MeshAction) -> Result<()> {
-        let args = wg_set_args(&self.real_interface(), action);
+        let psk = match action {
+            MeshAction::Probe { preshared_key, .. } => Some(write_psk_file(&self.tunnel_dir, preshared_key.as_ref())?),
+            _ => None,
+        };
+        let psk_arg = psk.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+        let args = wg_set_args(&self.real_interface(), action, &psk_arg);
         let refs: Vec<&str> = args.iter().map(String::as_str).collect();
         let out = Self::run("wg", &refs).await?;
+        if let Some(p) = &psk {
+            let _ = std::fs::remove_file(p); // wg ya la leyó
+        }
         if !out.status.success() {
             let err = String::from_utf8_lossy(&out.stderr);
             return Err(Error::new(ErrorKind::Tunnel, format!("wg set falló: {}", err.lines().last().unwrap_or(""))));
