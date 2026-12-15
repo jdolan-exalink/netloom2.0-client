@@ -16,7 +16,7 @@
 //! acciones a aplicar en el backend. Así se testea sin WireGuard ni privilegios.
 
 use crate::error::{Error, ErrorKind, Result};
-use crate::wgconf::PublicKey;
+use crate::wgconf::{PublicKey, WgKey};
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -40,6 +40,8 @@ pub struct MeshPeer {
     pub tunnel_ip: IpAddr,
     pub endpoints: Vec<SocketAddr>,
     pub keepalive: u16,
+    /// Clave precompartida del par (post-cuántico): el servidor la manda si ambos extremos la soportan.
+    pub preshared_key: Option<WgKey>,
 }
 
 /// Respuesta de `GET /mesh`, validada. Los pares inválidos se descartan con aviso.
@@ -101,7 +103,11 @@ fn parse_peer(v: &Value) -> Result<MeshPeer> {
         return Err(bad("sin endpoints válidos"));
     }
     let keepalive = v.get("persistent_keepalive").and_then(Value::as_u64).unwrap_or(5).clamp(1, 120) as u16;
-    Ok(MeshPeer { peer_id, name, public_key, tunnel_ip, endpoints, keepalive })
+    let preshared_key = match v.get("preshared_key").and_then(Value::as_str) {
+        Some(k) if !k.trim().is_empty() => Some(WgKey::parse("mesh.preshared_key", k)?),
+        _ => None,
+    };
+    Ok(MeshPeer { peer_id, name, public_key, tunnel_ip, endpoints, keepalive, preshared_key })
 }
 
 /// Cambio a aplicar en la interfaz WireGuard.
@@ -109,7 +115,8 @@ fn parse_peer(v: &Value) -> Result<MeshPeer> {
 pub enum MeshAction {
     /// Crear/actualizar el peer directo apuntando a `endpoint`, **sin** AllowedIPs: el
     /// keepalive dispara el handshake y el tráfico sigue por el hub mientras tanto.
-    Probe { public_key: String, endpoint: SocketAddr, keepalive: u16 },
+    /// `preshared_key`: la del par, o `None` para quitarla (el otro extremo no la soporta).
+    Probe { public_key: String, endpoint: SocketAddr, keepalive: u16, preshared_key: Option<WgKey> },
     /// Hay handshake: el tráfico hacia `tunnel_ip/32` pasa a ir directo.
     Route { public_key: String, tunnel_ip: IpAddr },
     /// Quitar el peer directo (el tráfico vuelve al hub).
@@ -184,7 +191,11 @@ impl Mesh {
             let restart = match self.state.get(&id) {
                 None => true,
                 Some(st) => {
-                    (st.mode == LinkMode::Relayed && now >= st.retry_at) || st.peer.public_key != p.public_key
+                    (st.mode == LinkMode::Relayed && now >= st.retry_at)
+                        || st.peer.public_key != p.public_key
+                        // Clave del par nueva o quitada: se aplica con un Probe. Si había enlace
+                        // directo sigue en pie; el próximo rekey ya usa la clave nueva.
+                        || st.peer.preshared_key != p.preshared_key
                 }
             };
             if restart {
@@ -194,7 +205,7 @@ impl Mesh {
                     }
                 }
                 self.state.insert(id, PeerState { peer: p.clone(), mode: LinkMode::Trying, idx: 0, since: now, retry_at: 0 });
-                out.actions.push(MeshAction::Probe { public_key: key.clone(), endpoint: p.endpoints[0], keepalive: p.keepalive });
+                out.actions.push(MeshAction::Probe { public_key: key.clone(), endpoint: p.endpoints[0], keepalive: p.keepalive, preshared_key: p.preshared_key.clone() });
                 out.events.push(format!("probando enlace directo con {} en {}", p.name, p.endpoints[0]));
             }
             let st = self.state.get_mut(&id).expect("insertado");
@@ -218,7 +229,7 @@ impl Mesh {
                     st.mode = LinkMode::Trying;
                     st.idx = 0;
                     st.since = now;
-                    out.actions.push(MeshAction::Probe { public_key: key.clone(), endpoint: p.endpoints[0], keepalive: p.keepalive });
+                    out.actions.push(MeshAction::Probe { public_key: key.clone(), endpoint: p.endpoints[0], keepalive: p.keepalive, preshared_key: p.preshared_key.clone() });
                     out.events.push(format!("se perdió el enlace directo con {}; vuelve por el hub mientras prueba", p.name));
                 }
                 LinkMode::Trying if now.saturating_sub(st.since) > DIRECT_TIMEOUT => {
@@ -226,7 +237,7 @@ impl Mesh {
                     if st.idx < p.endpoints.len() {
                         st.since = now;
                         let ep = p.endpoints[st.idx];
-                        out.actions.push(MeshAction::Probe { public_key: key.clone(), endpoint: ep, keepalive: p.keepalive });
+                        out.actions.push(MeshAction::Probe { public_key: key.clone(), endpoint: ep, keepalive: p.keepalive, preshared_key: p.preshared_key.clone() });
                         out.events.push(format!("probando enlace directo con {} en {ep}", p.name));
                     } else {
                         st.mode = LinkMode::Relayed;
@@ -312,6 +323,58 @@ mod tests {
         .peers
     }
 
+    const PSK: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
+
+    fn plan_with_psk(psk: Option<&str>) -> Vec<MeshPeer> {
+        let mut p = json!({"peer_id": 9, "name": "ana", "public_key": KA, "tunnel_ip": "100.169.0.9",
+                           "endpoints": ["203.0.113.5:40000"], "persistent_keepalive": 5});
+        if let Some(k) = psk {
+            p["preshared_key"] = k.into();
+        }
+        MeshPlan::from_json(&json!({"enabled": true, "peers": [p]})).unwrap().peers
+    }
+
+    fn probe_key(a: &MeshAction) -> Option<String> {
+        match a {
+            MeshAction::Probe { preshared_key, .. } => preshared_key.as_ref().map(|k| k.expose().to_owned()),
+            _ => panic!("no es Probe: {a:?}"),
+        }
+    }
+
+    #[test]
+    fn pair_key_goes_in_the_probe() {
+        let peers = plan_with_psk(Some(PSK));
+        let r = Mesh::default().reconcile(&peers, &HashMap::new(), 1000);
+        assert_eq!(probe_key(&r.actions[0]).as_deref(), Some(PSK));
+    }
+
+    #[test]
+    fn invalid_pair_key_discards_the_peer() {
+        let p = MeshPlan::from_json(&json!({"enabled": true, "peers": [
+            {"peer_id": 1, "name": "x", "public_key": KA, "tunnel_ip": "100.169.0.2", "endpoints": ["1.2.3.4:5"],
+             "preshared_key": "corta"}
+        ]}))
+        .unwrap();
+        assert!(p.peers.is_empty() && p.warnings.len() == 1);
+    }
+
+    #[test]
+    fn pair_key_change_restarts_the_link() {
+        let mut m = Mesh::default();
+        m.reconcile(&plan_with_psk(None), &HashMap::new(), 1000);
+        m.reconcile(&plan_with_psk(None), &hs(KA, 1005), 1010); // directo
+        // El otro extremo pasó a soportar claves: ambos re-prueban con la clave nueva.
+        let r = m.reconcile(&plan_with_psk(Some(PSK)), &hs(KA, 1005), 1020);
+        // Probe aplica la clave y la ruta directa sigue (la sesión vigente dura hasta el próximo
+        // rekey de WireGuard, ≤ 2 min; desde ahí el handshake ya usa la clave nueva).
+        assert_eq!(r.actions.len(), 2);
+        assert_eq!(probe_key(&r.actions[0]).as_deref(), Some(PSK));
+        assert!(matches!(r.actions[1], MeshAction::Route { .. }));
+        // Y si deja de soportarlas (app vieja), la clave se quita.
+        let r = m.reconcile(&plan_with_psk(None), &hs(KA, 1005), 1030);
+        assert_eq!(probe_key(&r.actions[0]), None);
+    }
+
     fn hs(key: &str, t: u64) -> HashMap<String, u64> {
         HashMap::from([(key.to_owned(), t)])
     }
@@ -338,7 +401,7 @@ mod tests {
         let r = m.reconcile(&peers, &HashMap::new(), 1000);
         assert_eq!(
             r.actions,
-            vec![MeshAction::Probe { public_key: KA.into(), endpoint: "203.0.113.5:40000".parse().unwrap(), keepalive: 5 }]
+            vec![MeshAction::Probe { public_key: KA.into(), endpoint: "203.0.113.5:40000".parse().unwrap(), keepalive: 5, preshared_key: None }]
         );
         assert!(r.direct.is_empty() && r.relayed.is_empty());
 

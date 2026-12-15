@@ -4,7 +4,7 @@
 //! usa la instalación oficial o los binarios que el instalador de NETLoom deja en
 //! `Program Files\NETLoom\wireguard`. Siguiente paso previsto: embeber `wireguard-nt`.
 
-use super::{now_unix, parse_dump_peers, parse_wg_dump, wg_set_args, TunnelBackend, TunnelStats, INTERFACE};
+use super::{now_unix, parse_dump_peers, parse_wg_dump, wg_set_args, write_psk_file, TunnelBackend, TunnelStats, INTERFACE};
 use crate::mesh::MeshAction;
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -178,9 +178,15 @@ impl TunnelBackend for WindowsBackend {
     async fn apply_mesh(&self, action: &MeshAction) -> Result<()> {
         let wg = Self::find_tool("wg.exe")
             .ok_or_else(|| Error::new(ErrorKind::Tunnel, "No se encontró wg.exe de WireGuard."))?;
-        let args = wg_set_args(INTERFACE, action);
+        let psk = match action {
+            MeshAction::Probe { preshared_key, .. } => Some(write_psk_file(&self.tunnel_dir, preshared_key.as_ref())?),
+            _ => None,
+        };
+        let psk_arg = psk.as_ref().map(|p| p.path().to_string_lossy().into_owned()).unwrap_or_default();
+        let args = wg_set_args(INTERFACE, action, &psk_arg);
         let refs: Vec<&str> = args.iter().map(String::as_str).collect();
         let out = Self::run(&wg, &refs).await?;
+        drop(psk); // wg ya la leyó; en los caminos de error se borra igual al salir
         if !out.status.success() {
             return Err(tool_error("wg set", &out));
         }

@@ -96,10 +96,13 @@ pub fn parse_wg_dump(out: &str, now_unix: u64, hub_key: Option<&str>) -> Option<
 /// Argumentos de `wg set <iface> ...` para una acción del mesh. Los valores ya vienen
 /// validados (clave base64 de 32 bytes, `SocketAddr`, `IpAddr`) y van como argumentos
 /// separados, sin shell de por medio.
-pub fn wg_set_args(iface: &str, action: &MeshAction) -> Vec<String> {
+///
+/// La clave del par va por archivo (`psk_file`, ver [`write_psk_file`]): nunca en la línea de
+/// comandos, que cualquier proceso del equipo puede leer.
+pub fn wg_set_args(iface: &str, action: &MeshAction, psk_file: &str) -> Vec<String> {
     let mut a = vec!["set".to_owned(), iface.to_owned(), "peer".to_owned()];
     match action {
-        MeshAction::Probe { public_key, endpoint, keepalive } => {
+        MeshAction::Probe { public_key, endpoint, keepalive, .. } => {
             a.extend([
                 public_key.clone(),
                 "endpoint".into(),
@@ -108,6 +111,8 @@ pub fn wg_set_args(iface: &str, action: &MeshAction) -> Vec<String> {
                 String::new(),
                 "persistent-keepalive".into(),
                 keepalive.to_string(),
+                "preshared-key".into(),
+                psk_file.to_owned(),
             ]);
         }
         MeshAction::Route { public_key, tunnel_ip } => {
@@ -117,6 +122,44 @@ pub fn wg_set_args(iface: &str, action: &MeshAction) -> Vec<String> {
         MeshAction::Remove { public_key } => a.extend([public_key.clone(), "remove".into()]),
     }
     a
+}
+
+/// Archivo con la clave del par para `wg set ... preshared-key <archivo>`, en el directorio
+/// del túnel (solo el dueño puede leerlo). Sin clave queda vacío y `wg` la quita. Se borra al
+/// soltarlo, también si `wg` falla o no arranca: la clave no queda en disco.
+pub struct PskFile(std::path::PathBuf);
+
+impl PskFile {
+    pub fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for PskFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+pub fn write_psk_file(dir: &std::path::Path, key: Option<&crate::wgconf::WgKey>) -> std::io::Result<PskFile> {
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    // Nombre propio en cada uso: nada que borrar antes (un antivirus puede tener el anterior abierto).
+    let name = format!("mesh-{}-{}.psk", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = PskFile(dir.join(name));
+    let mut f = opts.open(file.path())?;
+    if let Some(k) = key {
+        writeln!(f, "{}", k.expose())?; // si falla, `file` se suelta y se borra
+    }
+    Ok(file)
 }
 
 /// Backend adecuado para este sistema.
@@ -173,13 +216,44 @@ mod tests {
 
     #[test]
     fn wg_set_arguments() {
-        let probe = MeshAction::Probe { public_key: "K".into(), endpoint: "1.2.3.4:5".parse().unwrap(), keepalive: 5 };
+        let probe = MeshAction::Probe { public_key: "K".into(), endpoint: "1.2.3.4:5".parse().unwrap(), keepalive: 5, preshared_key: None };
+        // La clave va siempre por archivo (vacío = sin clave), nunca en la línea de comandos.
         assert_eq!(
-            wg_set_args("netloom0", &probe),
-            ["set", "netloom0", "peer", "K", "endpoint", "1.2.3.4:5", "allowed-ips", "", "persistent-keepalive", "5"]
+            wg_set_args("netloom0", &probe, "/t/mesh.psk"),
+            ["set", "netloom0", "peer", "K", "endpoint", "1.2.3.4:5", "allowed-ips", "", "persistent-keepalive", "5",
+             "preshared-key", "/t/mesh.psk"]
         );
         let route = MeshAction::Route { public_key: "K".into(), tunnel_ip: "100.169.0.9".parse().unwrap() };
-        assert_eq!(wg_set_args("x", &route)[3..], ["K", "allowed-ips", "100.169.0.9/32"]);
-        assert_eq!(wg_set_args("x", &MeshAction::Remove { public_key: "K".into() })[3..], ["K", "remove"]);
+        assert_eq!(wg_set_args("x", &route, "f")[3..], ["K", "allowed-ips", "100.169.0.9/32"]);
+        assert_eq!(wg_set_args("x", &MeshAction::Remove { public_key: "K".into() }, "f")[3..], ["K", "remove"]);
+    }
+
+    #[test]
+    fn psk_file_holds_the_key_or_nothing() {
+        let dir = std::env::temp_dir().join(format!("nl-psk-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let key = crate::wgconf::WgKey::parse("k", "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=").unwrap();
+        let f = write_psk_file(&dir, Some(&key)).unwrap();
+        let path = f.path().to_owned();
+        let text = std::fs::read_to_string(&path).unwrap();
+        #[cfg(unix)]
+        let mode = {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777
+        };
+        drop(f); // también si `wg` falla o no arranca: el guardián la borra
+        let gone = !path.exists();
+        let empty = write_psk_file(&dir, None).unwrap();
+        let empty_text = std::fs::read_to_string(empty.path()).unwrap();
+        let other = write_psk_file(&dir, None).unwrap();
+        let distinct = other.path() != empty.path();
+        drop((empty, other));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(text.trim(), key.expose());
+        #[cfg(unix)]
+        assert_eq!(mode, 0o600);
+        assert!(gone, "la clave quedó en disco");
+        assert_eq!(empty_text, "");
+        assert!(distinct, "cada uso tiene su propio archivo");
     }
 }

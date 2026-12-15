@@ -116,10 +116,56 @@ impl ControlPlaneFactory for HttpFactory {
 pub struct HttpControlPlane {
     base: String,
     http: reqwest::Client,
+    /// HTTPS (con X25519MLKEM768): solo así se piden claves precompartidas.
+    pq_tls: bool,
+}
+
+/// Cuerpo de `POST /status` (latido).
+fn status_body(peer: Value, r: &StatusReport, pq_tls: bool) -> Value {
+    let status = match r.status {
+        TunnelStatus::Connected => "connected",
+        TunnelStatus::Disconnected => "disconnected",
+    };
+    let mut body = json!({
+        "peer_id": peer,
+        "tunnel_status": status,
+        "last_handshake": Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+        // Aplica claves precompartidas (hub y mesh) y su TLS ofrece X25519MLKEM768; por HTTP
+        // plano la clave viajaría en claro, así que no se pide.
+        "capabilities": if pq_tls { CAPABILITIES } else { &[] },
+    });
+    if let Some(rev) = r.applied_revision.filter(|r| *r > 0) {
+        body["applied_revision"] = rev.into();
+    }
+    if let Some(b) = r.bytes_sent {
+        body["bytes_sent"] = b.into();
+    }
+    if let Some(b) = r.bytes_received {
+        body["bytes_received"] = b.into();
+    }
+    body
+}
+
+/// Lo que esta app declara en el latido.
+pub const CAPABILITIES: &[&str] = &["psk"];
+
+/// TLS de toda la app: aws-lc-rs con el intercambio híbrido post-cuántico `X25519MLKEM768`
+/// primero (las claves precompartidas de WireGuard viajan por este canal).
+pub fn crypto_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::aws_lc_rs::default_provider()
+}
+
+/// reqwest usa el proveedor por defecto del proceso (modos Verify e Insecure).
+fn install_crypto_provider() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let _ = crypto_provider().install_default();
+    });
 }
 
 impl HttpControlPlane {
     pub fn new(profile: &Profile) -> Result<Self> {
+        install_crypto_provider();
         let builder = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(10))
             .connect_timeout(std::time::Duration::from_secs(6))
@@ -133,7 +179,9 @@ impl HttpControlPlane {
         let http = builder
             .build()
             .map_err(|e| Error::new(ErrorKind::Profile, format!("No se pudo crear el cliente HTTP: {e}")))?;
-        Ok(Self { base: profile.base_url.trim_end_matches('/').to_owned(), http })
+        let base = profile.base_url.trim_end_matches('/').to_owned();
+        let pq_tls = base.to_ascii_lowercase().starts_with("https://");
+        Ok(Self { base, http, pq_tls })
     }
 
     fn url(&self, path: &str) -> String {
@@ -300,24 +348,7 @@ impl ControlPlane for HttpControlPlane {
 
     async fn report_status(&self, s: &Session, r: &StatusReport) -> Result<()> {
         let Some(peer) = peer_id_value(s) else { return Ok(()) };
-        let status = match r.status {
-            TunnelStatus::Connected => "connected",
-            TunnelStatus::Disconnected => "disconnected",
-        };
-        let mut body = json!({
-            "peer_id": peer,
-            "tunnel_status": status,
-            "last_handshake": Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
-        });
-        if let Some(rev) = r.applied_revision.filter(|r| *r > 0) {
-            body["applied_revision"] = rev.into();
-        }
-        if let Some(b) = r.bytes_sent {
-            body["bytes_sent"] = b.into();
-        }
-        if let Some(b) = r.bytes_received {
-            body["bytes_received"] = b.into();
-        }
+        let body = status_body(peer, r, self.pq_tls);
         self.send(self.http.post(self.url("status")).json(&body).bearer_auth(s.access_token.expose()))
             .await
             .map(|_| ())
@@ -374,7 +405,7 @@ impl ControlPlane for HttpControlPlane {
 mod pinning {
     use super::*;
     use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-    use rustls::crypto::{ring, verify_tls12_signature, verify_tls13_signature, CryptoProvider};
+    use rustls::crypto::{verify_tls12_signature, verify_tls13_signature, CryptoProvider};
     use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
     use rustls::{DigitallySignedStruct, SignatureScheme};
     use sha2::{Digest, Sha256};
@@ -429,7 +460,7 @@ mod pinning {
             .ok()
             .filter(|b| b.len() == 32)
             .ok_or_else(|| Error::new(ErrorKind::Profile, "Huella SHA-256 inválida."))?;
-        let provider = Arc::new(ring::default_provider());
+        let provider = Arc::new(crypto_provider());
         let cfg = rustls::ClientConfig::builder_with_provider(provider.clone())
             .with_safe_default_protocol_versions()
             .map_err(|e| Error::new(ErrorKind::Tls, e.to_string()))?
@@ -474,6 +505,34 @@ mod tests {
         assert!(HttpControlPlane::new(&p).is_ok());
         let pinned = Profile { tls: TlsMode::Pinned { sha256: "ab".repeat(32) }, ..p };
         assert!(HttpControlPlane::new(&pinned).is_ok());
+        let insecure = Profile { tls: TlsMode::Insecure, ..pinned };
+        assert!(HttpControlPlane::new(&insecure).is_ok());
+    }
+
+    #[test]
+    fn tls_offers_the_post_quantum_exchange_first() {
+        let p = crypto_provider();
+        assert_eq!(p.kx_groups[0].name(), rustls::NamedGroup::X25519MLKEM768);
+    }
+
+    #[test]
+    fn heartbeat_declares_preshared_key_support() {
+        let r = StatusReport { status: TunnelStatus::Connected, applied_revision: Some(3), bytes_sent: None, bytes_received: None };
+        let body = status_body(json!(5), &r, true);
+        assert_eq!(body["capabilities"], json!(["psk"]));
+        assert_eq!(body["applied_revision"], json!(3));
+    }
+
+    #[test]
+    fn plain_http_does_not_declare_preshared_keys() {
+        // Sin TLS (post-cuántico) la clave viajaría en claro: no se pide.
+        let r = StatusReport { status: TunnelStatus::Connected, applied_revision: None, bytes_sent: None, bytes_received: None };
+        assert_eq!(status_body(json!(5), &r, false)["capabilities"], json!([]));
+        let mut p = Profile::new("x", "http://vpn.example.com", "u");
+        p.allow_plain_http = true;
+        assert!(!HttpControlPlane::new(&p.validated().unwrap()).unwrap().pq_tls);
+        let p = Profile::new("x", "https://vpn.example.com", "u").validated().unwrap();
+        assert!(HttpControlPlane::new(&p).unwrap().pq_tls);
     }
 }
 
@@ -481,7 +540,7 @@ mod tests {
 /// usuario la compare con la que le dio su administrador y la fije en el nodo.
 pub async fn probe_fingerprint(base_url: &str) -> Result<String> {
     use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-    use rustls::crypto::{ring, verify_tls12_signature, verify_tls13_signature, CryptoProvider};
+    use rustls::crypto::{verify_tls12_signature, verify_tls13_signature, CryptoProvider};
     use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
     use rustls::{DigitallySignedStruct, SignatureScheme};
     use sha2::{Digest, Sha256};
@@ -520,7 +579,7 @@ pub async fn probe_fingerprint(base_url: &str) -> Result<String> {
     if !url.starts_with("https://") {
         return Err(Error::new(ErrorKind::Profile, "La huella solo aplica a URLs https://"));
     }
-    let provider = Arc::new(ring::default_provider());
+    let provider = Arc::new(crypto_provider());
     let capture = Arc::new(Capture { seen: Mutex::new(None), provider: provider.clone() });
     let cfg = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
