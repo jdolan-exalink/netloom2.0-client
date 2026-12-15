@@ -28,6 +28,9 @@ kotlin {
 
 dependencies {
     implementation(project(":tauri-android"))
+    // ActivityResult (permiso de VPN): tauri-android lo trae como dependencia interna, no lo expone.
+    // Misma versión que pide su appcompat 1.6.0.
+    implementation("androidx.activity:activity-ktx:1.6.0")
     // wireguard-android (Apache 2.0): GoBackend = wireguard-go + VpnService.
     implementation("com.wireguard.android:tunnel:1.0.20230706")
 }
