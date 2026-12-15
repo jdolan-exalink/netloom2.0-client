@@ -7,6 +7,8 @@ use async_trait::async_trait;
 use serde::Serialize;
 use std::collections::HashMap;
 
+#[cfg(unix)]
+pub mod helper;
 pub mod mock;
 #[cfg(unix)]
 pub mod unix;

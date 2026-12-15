@@ -1,9 +1,9 @@
 //! Errores del núcleo, con una categoría estable que la UI usa para mostrar
 //! mensajes accionables (en vez de buscar texto dentro de la excepción).
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ErrorKind {
     /// Usuario o contraseña inválidos (HTTP 401).

@@ -177,6 +177,98 @@ impl TunnelConfig {
     }
 }
 
+/// `TunnelConfig` as it crosses the local socket to the Linux helper (netloom-helper), which
+/// renders it as root. Everything is re-validated on arrival with the same rules as the
+/// server's JSON: nothing a local client sends can add a line (PostUp...) to the `.conf`.
+#[derive(Clone, Serialize, serde::Deserialize)]
+pub struct WireTunnel {
+    pub private_key: String,
+    pub addresses: Vec<String>,
+    pub dns: Vec<String>,
+    pub dns_search: Vec<String>,
+    pub mtu: Option<u16>,
+    pub listen_port: Option<u16>,
+    pub server_public_key: String,
+    pub preshared_key: Option<String>,
+    pub endpoint: String,
+    pub allowed_ips: Vec<String>,
+    pub persistent_keepalive: u16,
+}
+
+impl std::fmt::Debug for WireTunnel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WireTunnel")
+            .field("addresses", &self.addresses)
+            .field("endpoint", &self.endpoint)
+            .field("allowed_ips", &self.allowed_ips)
+            .finish_non_exhaustive()
+    }
+}
+
+impl TunnelConfig {
+    pub fn to_wire(&self) -> WireTunnel {
+        let nets = |v: &[IpNet]| v.iter().map(ToString::to_string).collect();
+        WireTunnel {
+            private_key: self.private_key.expose().to_owned(),
+            addresses: nets(&self.addresses),
+            dns: self.dns.iter().map(ToString::to_string).collect(),
+            dns_search: self.dns_search.clone(),
+            mtu: self.mtu,
+            listen_port: self.listen_port,
+            server_public_key: self.server_public_key.as_str().to_owned(),
+            preshared_key: self.preshared_key.as_ref().map(|k| k.expose().to_owned()),
+            endpoint: self.endpoint.to_string(),
+            allowed_ips: nets(&self.allowed_ips),
+            persistent_keepalive: self.persistent_keepalive,
+        }
+    }
+
+    pub fn from_wire(w: &WireTunnel) -> Result<Self> {
+        let addresses = parse_nets("addresses", &w.addresses, false)?;
+        if addresses.is_empty() {
+            return Err(invalid("addresses vacío"));
+        }
+        let dns = w
+            .dns
+            .iter()
+            .map(|d| d.parse::<IpAddr>().map_err(|_| invalid(format!("dns: '{}' no es una IP", sanitize(d)))))
+            .collect::<Result<Vec<_>>>()?;
+        for d in &w.dns_search {
+            if !is_domain(d) {
+                return Err(invalid(format!("dns_search: '{}' no es un dominio", sanitize(d))));
+            }
+        }
+        if let Some(m) = w.mtu {
+            if !(576..=9000).contains(&m) {
+                return Err(invalid(format!("mtu fuera de rango: {m}")));
+            }
+        }
+        if w.listen_port == Some(0) {
+            return Err(invalid("listen_port inválido: 0"));
+        }
+        if w.persistent_keepalive > 3600 {
+            return Err(invalid(format!("persistent_keepalive fuera de rango: {}", w.persistent_keepalive)));
+        }
+        let endpoint = Endpoint::parse(&w.endpoint, 0)?;
+        if endpoint.port == 0 {
+            return Err(invalid("endpoint sin puerto"));
+        }
+        Ok(Self {
+            private_key: WgKey::parse("private_key", &w.private_key)?,
+            addresses,
+            dns,
+            dns_search: w.dns_search.clone(),
+            mtu: w.mtu,
+            listen_port: w.listen_port,
+            server_public_key: PublicKey::parse("server_public_key", &w.server_public_key)?,
+            preshared_key: w.preshared_key.as_deref().map(|k| WgKey::parse("preshared_key", k)).transpose()?,
+            endpoint,
+            allowed_ips: parse_nets("allowed_ips", &w.allowed_ips, false)?,
+            persistent_keepalive: w.persistent_keepalive,
+        })
+    }
+}
+
 /// Lo que el servidor envía, ya interpretado pero antes de aplicar la política de rutas local.
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
@@ -436,6 +528,73 @@ mod tests {
 
     const K1: &str = "YAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmk=";
     const K2: &str = "xTIBA5rboUvnH4htodjb6e697QjLERt1NAB4mZqp8Dg=";
+
+    // ---- wire format for the Linux helper (it renders the config as root) ----
+
+    fn sample_tunnel() -> TunnelConfig {
+        let mut v = sample();
+        v["peer"]["dns"] = json!(["10.0.0.53", "empresa.local"]);
+        v["peer"]["preshared_key"] = json!(K2);
+        v["peer"]["mtu"] = json!(1380);
+        let mut t = ServerConfig::from_json(&v).unwrap().tunnel;
+        t.listen_port = Some(51821);
+        t
+    }
+
+    #[test]
+    fn wire_round_trip_keeps_the_config() {
+        let t = sample_tunnel();
+        let back = TunnelConfig::from_wire(&t.to_wire()).unwrap();
+        assert_eq!(back.to_conf(), t.to_conf());
+    }
+
+    #[test]
+    fn wire_rejects_anything_that_could_add_lines_to_the_conf() {
+        // wg-quick runs PostUp/PreUp as root: a local client must not be able to slip one in.
+        const EVIL: &str = "x\nPostUp = touch /tmp/pwned";
+        type Spoil = Box<dyn Fn(&mut WireTunnel)>;
+        let cases: Vec<(&str, Spoil)> = vec![
+            ("dns_search", Box::new(|w| w.dns_search.push(EVIL.into()))),
+            ("endpoint", Box::new(|w| w.endpoint = format!("vpn.example.com:51820{EVIL}"))),
+            ("private_key", Box::new(|w| w.private_key = format!("{K1}{EVIL}"))),
+            ("server_public_key", Box::new(|w| w.server_public_key = format!("{K2}\nPostUp = id"))),
+            ("preshared_key", Box::new(|w| w.preshared_key = Some(format!("{K2}{EVIL}")))),
+            ("addresses", Box::new(|w| w.addresses.push(format!("10.0.0.1/32{EVIL}")))),
+            ("allowed_ips", Box::new(|w| w.allowed_ips.push("0.0.0.0/0\nTable = off".into()))),
+            ("dns", Box::new(|w| w.dns.push("1.1.1.1\nPostUp = id".into()))),
+        ];
+        for (field, spoil) in cases {
+            let mut w = sample_tunnel().to_wire();
+            spoil(&mut w);
+            assert!(TunnelConfig::from_wire(&w).is_err(), "{field} aceptó un salto de línea");
+        }
+    }
+
+    #[test]
+    fn wire_checks_ranges_and_requires_an_address() {
+        let mut w = sample_tunnel().to_wire();
+        w.mtu = Some(100);
+        assert!(TunnelConfig::from_wire(&w).is_err(), "mtu");
+        let mut w = sample_tunnel().to_wire();
+        w.persistent_keepalive = 7200;
+        assert!(TunnelConfig::from_wire(&w).is_err(), "keepalive");
+        let mut w = sample_tunnel().to_wire();
+        w.listen_port = Some(0);
+        assert!(TunnelConfig::from_wire(&w).is_err(), "listen_port");
+        let mut w = sample_tunnel().to_wire();
+        w.addresses.clear();
+        assert!(TunnelConfig::from_wire(&w).is_err(), "address");
+        let mut w = sample_tunnel().to_wire();
+        w.endpoint = "vpn.example.com".into();
+        assert!(TunnelConfig::from_wire(&w).is_err(), "endpoint without port");
+    }
+
+    #[test]
+    fn wire_debug_does_not_print_keys() {
+        let w = sample_tunnel().to_wire();
+        let text = format!("{w:?}");
+        assert!(!text.contains(K1) && !text.contains(K2), "{text}");
+    }
 
     fn sample() -> Value {
         json!({

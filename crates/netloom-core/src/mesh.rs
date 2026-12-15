@@ -123,6 +123,64 @@ pub enum MeshAction {
     Remove { public_key: String },
 }
 
+/// `MeshAction` as it crosses the local socket to the Linux helper; validated on arrival.
+#[derive(Clone, Serialize, serde::Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum WireMesh {
+    Probe { public_key: String, endpoint: String, keepalive: u16, #[serde(default)] preshared_key: Option<String> },
+    Route { public_key: String, tunnel_ip: String },
+    Remove { public_key: String },
+}
+
+impl std::fmt::Debug for WireMesh {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Probe { public_key, endpoint, .. } => write!(f, "Probe({public_key}, {endpoint})"),
+            Self::Route { public_key, tunnel_ip } => write!(f, "Route({public_key}, {tunnel_ip})"),
+            Self::Remove { public_key } => write!(f, "Remove({public_key})"),
+        }
+    }
+}
+
+impl MeshAction {
+    pub fn to_wire(&self) -> WireMesh {
+        match self {
+            Self::Probe { public_key, endpoint, keepalive, preshared_key } => WireMesh::Probe {
+                public_key: public_key.clone(),
+                endpoint: endpoint.to_string(),
+                keepalive: *keepalive,
+                preshared_key: preshared_key.as_ref().map(|k| k.expose().to_owned()),
+            },
+            Self::Route { public_key, tunnel_ip } => WireMesh::Route { public_key: public_key.clone(), tunnel_ip: tunnel_ip.to_string() },
+            Self::Remove { public_key } => WireMesh::Remove { public_key: public_key.clone() },
+        }
+    }
+
+    pub fn from_wire(w: &WireMesh) -> crate::error::Result<Self> {
+        use crate::error::{Error, ErrorKind};
+        let bad = |m: &str| Error::new(ErrorKind::InvalidConfig, m.to_owned());
+        let key = |k: &str| crate::wgconf::PublicKey::parse("public_key", k).map(|p| p.as_str().to_owned());
+        Ok(match w {
+            WireMesh::Probe { public_key, endpoint, keepalive, preshared_key } => {
+                if *keepalive > 3600 {
+                    return Err(bad("keepalive fuera de rango"));
+                }
+                Self::Probe {
+                    public_key: key(public_key)?,
+                    endpoint: endpoint.parse().map_err(|_| bad("endpoint: se espera IP:puerto"))?,
+                    keepalive: *keepalive,
+                    preshared_key: preshared_key.as_deref().map(|k| WgKey::parse("preshared_key", k)).transpose()?,
+                }
+            }
+            WireMesh::Route { public_key, tunnel_ip } => Self::Route {
+                public_key: key(public_key)?,
+                tunnel_ip: tunnel_ip.parse().map_err(|_| bad("tunnel_ip: se espera una IP"))?,
+            },
+            WireMesh::Remove { public_key } => Self::Remove { public_key: key(public_key)? },
+        })
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LinkMode {
@@ -312,6 +370,43 @@ mod tests {
 
     const KA: &str = "xTIBA5rboUvnH4htodjb6e697QjLERt1NAB4mZqp8Dg=";
     const KB: &str = "YAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmk=";
+
+    #[test]
+    fn mesh_actions_cross_the_helper_validated() {
+        let psk = WgKey::parse("k", KB).unwrap();
+        let actions = [
+            MeshAction::Probe { public_key: KA.into(), endpoint: "1.2.3.4:51821".parse().unwrap(), keepalive: 5, preshared_key: Some(psk) },
+            MeshAction::Probe { public_key: KA.into(), endpoint: "[2001:db8::1]:51821".parse().unwrap(), keepalive: 5, preshared_key: None },
+            MeshAction::Route { public_key: KA.into(), tunnel_ip: "100.169.0.9".parse().unwrap() },
+            MeshAction::Remove { public_key: KA.into() },
+        ];
+        for a in actions {
+            let wire = serde_json::to_string(&a.to_wire()).unwrap();
+            let back = MeshAction::from_wire(&serde_json::from_str(&wire).unwrap()).unwrap();
+            assert_eq!(back, a);
+            assert!(!wire.contains(KB) || matches!(a, MeshAction::Probe { .. }));
+        }
+    }
+
+    #[test]
+    fn mesh_wire_rejects_bad_keys_and_values() {
+        for bad in [
+            json!({"op": "remove", "public_key": "not-a-key"}),
+            json!({"op": "remove", "public_key": format!("{KA}\nPostUp = id")}),
+            json!({"op": "route", "public_key": KA, "tunnel_ip": "100.169.0.0/16"}),
+            json!({"op": "probe", "public_key": KA, "endpoint": "vpn.example.com:1", "keepalive": 5}),
+            json!({"op": "probe", "public_key": KA, "endpoint": "1.2.3.4:5", "keepalive": 99999}),
+            json!({"op": "probe", "public_key": KA, "endpoint": "1.2.3.4:5", "keepalive": 5, "preshared_key": "xx"}),
+            json!({"op": "reboot"}),
+        ] {
+            let parsed: std::result::Result<WireMesh, _> = serde_json::from_value(bad.clone());
+            let ok = parsed.ok().map(|w| MeshAction::from_wire(&w).is_ok()).unwrap_or(false);
+            assert!(!ok, "aceptó {bad}");
+        }
+        // Surrounding whitespace is dropped, never passed on to `wg`.
+        let w: WireMesh = serde_json::from_value(json!({"op": "remove", "public_key": format!(" {KA}\n")})).unwrap();
+        assert_eq!(MeshAction::from_wire(&w).unwrap(), MeshAction::Remove { public_key: KA.into() });
+    }
 
     fn plan(endpoints: &[&str]) -> Vec<MeshPeer> {
         MeshPlan::from_json(&json!({
