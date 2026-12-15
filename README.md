@@ -170,6 +170,14 @@ sudo apt install ./NETLoom_2.1.1_amd64.deb   # depende de wireguard-tools
 - **El servicio vuelve a validar todo lo que recibe** (claves, redes, DNS, endpoint) con las
   mismas reglas que la config del servidor. Así nadie del grupo puede meter una línea
   (`PostUp`…) en el `.conf` que `wg-quick` ejecuta como root.
+- **Una sola persona maneja el túnel a la vez.** Mientras está levantado, solo quien lo levantó
+  (o root) puede bajarlo, cambiarlo, tocar el mesh o leer su estado. El mesh nunca puede tocar
+  el enlace con el hub, y el puerto local tiene que ser 1024 o más.
+- **El servicio aguanta clientes lentos o en masa:** atiende hasta 32 conexiones, corta a quien
+  no manda nada en 10 s y limita el tamaño de cada lista.
+- **DNS:** si el sistema no tiene `resolvconf` (Ubuntu y Debian con systemd-resolved), el
+  servicio configura el DNS del túnel con `resolvectl`. Todas las consultas van por el túnel,
+  como hace `wg-quick`.
 - **Al parar o desinstalar el servicio**, baja el túnel. Diagnóstico:
   `systemctl status netloom-helper` y `journalctl -u netloom-helper`.
 - **El mesh funciona igual que en Windows:** `wg set` sobre la misma interfaz, `netloom0`.

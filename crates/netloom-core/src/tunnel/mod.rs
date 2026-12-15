@@ -172,8 +172,8 @@ pub fn platform_backend(tunnel_dir: std::path::PathBuf) -> Box<dyn TunnelBackend
     }
     #[cfg(target_os = "linux")]
     {
-        use std::os::unix::fs::MetadataExt;
-        let root = std::fs::metadata("/proc/self").map(|m| m.uid() == 0).unwrap_or(false);
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        let root = unsafe { libc::geteuid() } == 0;
         linux_backend(root, tunnel_dir)
     }
     #[cfg(all(unix, not(target_os = "linux")))]

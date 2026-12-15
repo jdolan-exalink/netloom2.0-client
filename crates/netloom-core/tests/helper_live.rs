@@ -55,10 +55,31 @@ async fn the_installed_service_brings_a_real_tunnel_up_and_down() {
     assert!(ip_addr().is_empty(), "the interface is still there");
 }
 
+#[tokio::test]
+#[ignore = "needs the installed netloom-helper service and resolvconf or systemd-resolved"]
+async fn the_tunnel_dns_is_set_up() {
+    let helper = HelperBackend::new(SOCKET.into());
+    let cfg = ServerConfig::from_json(&json!({
+        "peer": {"private_key": key(), "address": "10.123.0.2/32", "dns": ["10.123.0.53", "empresa.local"]},
+        "server": {"public_key": key(), "endpoint": "127.0.0.1:51999"},
+        "interface": {"allowed_ips": ["10.123.0.0/24"]},
+    }))
+    .unwrap()
+    .tunnel;
+    let up = helper.up(&cfg).await;
+    let status = Command::new("resolvectl").args(["dns", INTERFACE]).output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
+    helper.down().await.unwrap();
+    up.expect("up with DNS");
+    if let Ok(s) = status {
+        assert!(s.contains("10.123.0.53"), "resolvectl: {s}");
+    }
+}
+
 #[test]
 #[ignore = "needs the installed netloom-helper service"]
 fn a_forged_config_does_not_run_anything_as_root() {
-    let marker = std::path::Path::new("/tmp/netloom-helper-pwned");
+    // Not /tmp: the service has PrivateTmp, so a file there would be invisible to this test.
+    let marker = std::path::Path::new("/run/netloom-helper-pwned");
     let mut w = ServerConfig::from_json(&json!({
         "peer": {"private_key": key(), "address": "10.123.0.2/32", "dns": ["10.0.0.53"]},
         "server": {"public_key": key(), "endpoint": "127.0.0.1:51999"},

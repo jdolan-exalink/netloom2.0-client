@@ -36,7 +36,6 @@
       "nsis",
       "msi",
       "deb",
-      "appimage",
       "dmg"
     ],
     "category": "Utility",

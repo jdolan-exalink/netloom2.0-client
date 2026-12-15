@@ -9,7 +9,8 @@
           "/usr/lib/systemd/system/netloom-helper.service": "../../packaging/linux/netloom-helper.service"
         },
         "postInstallScript": "../../packaging/linux/postinst",
-        "preRemoveScript": "../../packaging/linux/prerm"
+        "preRemoveScript": "../../packaging/linux/prerm",
+        "postRemoveScript": "../../packaging/linux/postrm"
       }
     }
   }

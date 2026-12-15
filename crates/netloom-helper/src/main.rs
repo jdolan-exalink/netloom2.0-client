@@ -29,15 +29,16 @@ fn gid_of(group_file: &str, name: &str) -> Option<u32> {
 #[cfg(target_os = "linux")]
 mod linux {
     use super::gid_of;
-    use netloom_core::tunnel::helper::{serve, SOCKET};
+    use netloom_core::tunnel::helper::{Limits, Server, SOCKET};
     use netloom_core::tunnel::unix::WgQuickBackend;
     use netloom_core::tunnel::TunnelBackend;
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
     use std::sync::Arc;
 
     pub fn run() -> Result<(), String> {
-        if std::fs::metadata("/proc/self").map(|m| m.uid()).unwrap_or(1) != 0 {
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        if unsafe { libc::geteuid() } != 0 {
             return Err("tiene que correr como root (lo arranca systemd: netloom-helper.service)".into());
         }
         let groups = std::fs::read_to_string("/etc/group").map_err(|e| format!("/etc/group: {e}"))?;
@@ -54,20 +55,25 @@ mod linux {
         let rt = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
         rt.block_on(async move {
             let _ = std::fs::remove_file(socket); // left over by a previous run
+            // Born 0600 (umask), then handed to the group: never connectable by others meanwhile.
+            // SAFETY: umask only changes this process's file creation mask.
+            unsafe { libc::umask(0o077) };
             let listener = tokio::net::UnixListener::bind(socket).map_err(|e| format!("{SOCKET}: {e}"))?;
             std::os::unix::fs::chown(socket, Some(0), Some(gid)).map_err(|e| format!("chown {SOCKET}: {e}"))?;
             std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o660)).map_err(|e| e.to_string())?;
 
             let backend: Arc<dyn TunnelBackend> = Arc::new(WgQuickBackend::new(tunnel_dir));
+            let server = Arc::new(Server::new(backend, Limits::default()));
             eprintln!("netloom-helper escuchando en {SOCKET}");
             let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).map_err(|e| e.to_string())?;
             tokio::select! {
-                _ = serve(listener, backend.clone()) => {}
+                _ = server.clone().serve(listener) => {}
                 _ = term.recv() => {}
                 _ = tokio::signal::ctrl_c() => {}
             }
-            // Stopping the service (or uninstalling) must not leave the tunnel and its routes up.
-            let _ = backend.down().await;
+            // Stopping the service (or uninstalling) must not leave the tunnel and its routes up;
+            // it waits for an operation in progress.
+            server.shutdown().await;
             let _ = std::fs::remove_file(socket);
             Ok(())
         })

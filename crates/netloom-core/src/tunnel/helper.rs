@@ -49,49 +49,153 @@ struct WireStats {
     last_handshake_secs: Option<u64>,
 }
 
-/// Serves requests until the listener fails. Requests are handled one at a time.
-pub async fn serve(listener: UnixListener, backend: Arc<dyn TunnelBackend>) {
-    let lock = Arc::new(tokio::sync::Mutex::new(()));
-    loop {
-        let Ok((stream, _)) = listener.accept().await else { continue };
-        let backend = backend.clone();
-        let lock = lock.clone();
-        tokio::spawn(async move {
-            let _ = handle(stream, backend, lock).await;
-        });
+/// Service limits: an idle or flooding client cannot lock the app out.
+#[derive(Debug, Clone, Copy)]
+pub struct Limits {
+    /// Connections served at once; more wait in the listen backlog.
+    pub max_connections: usize,
+    /// Time a client gets to send each request.
+    pub read_timeout: Duration,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self { max_connections: 32, read_timeout: Duration::from_secs(10) }
     }
 }
 
-async fn handle(stream: UnixStream, backend: Arc<dyn TunnelBackend>, lock: Arc<tokio::sync::Mutex<()>>) -> std::io::Result<()> {
-    let (read, mut write) = stream.into_split();
-    let mut reader = BufReader::new(read.take(MAX_LINE + 1));
-    let mut line = String::new();
-    loop {
-        line.clear();
-        let n = reader.read_line(&mut line).await?;
-        if n == 0 {
-            return Ok(());
-        }
-        let too_long = n as u64 > MAX_LINE || !line.ends_with('\n');
-        let reply = if too_long {
-            refuse(ErrorKind::InvalidConfig, "pedido demasiado largo")
-        } else {
-            match serde_json::from_str::<Request>(line.trim_end()) {
-                Ok(req) => {
-                    let _guard = lock.lock().await;
-                    dispatch(req, backend.as_ref()).await
+#[derive(Default)]
+struct Session {
+    /// Who brought the tunnel up: only that user (or root) may drive it while it is up.
+    owner: Option<u32>,
+    /// The hub's key: mesh actions must never touch that peer.
+    hub: Option<String>,
+}
+
+/// The helper's state; its lock also serializes every tunnel operation.
+pub struct Server {
+    backend: Arc<dyn TunnelBackend>,
+    session: tokio::sync::Mutex<Session>,
+    limits: Limits,
+    slots: Arc<tokio::sync::Semaphore>,
+}
+
+/// Serves with the default limits until the task is dropped.
+pub async fn serve(listener: UnixListener, backend: Arc<dyn TunnelBackend>) {
+    Arc::new(Server::new(backend, Limits::default())).serve(listener).await
+}
+
+impl Server {
+    pub fn new(backend: Arc<dyn TunnelBackend>, limits: Limits) -> Self {
+        let slots = Arc::new(tokio::sync::Semaphore::new(limits.max_connections.max(1)));
+        Self { backend, session: tokio::sync::Mutex::default(), limits, slots }
+    }
+
+    pub async fn serve(self: Arc<Self>, listener: UnixListener) {
+        loop {
+            let Ok(permit) = self.slots.clone().acquire_owned().await else { return };
+            match listener.accept().await {
+                Ok((stream, _)) => {
+                    let me = self.clone();
+                    tokio::spawn(async move {
+                        let _ = me.handle(stream).await;
+                        drop(permit);
+                    });
                 }
-                Err(_) => refuse(ErrorKind::InvalidConfig, "pedido inválido"),
+                // Out of file descriptors and the like: back off instead of spinning.
+                Err(_) => {
+                    drop(permit);
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
             }
-        };
-        let mut out = serde_json::to_vec(&reply).unwrap_or_default();
-        out.push(b'\n');
-        write.write_all(&out).await?;
-        if too_long {
-            return Ok(()); // the rest of that line is not read
         }
-        // The `take` limit is per connection: renew it for the next request.
-        reader.get_mut().set_limit(MAX_LINE + 1);
+    }
+
+    /// Brings the tunnel down (service stop), waiting for any operation in progress.
+    pub async fn shutdown(&self) {
+        let mut session = self.session.lock().await;
+        let _ = self.backend.down().await;
+        *session = Session::default();
+    }
+
+    async fn handle(&self, stream: UnixStream) -> std::io::Result<()> {
+        let uid = stream.peer_cred().map(|c| c.uid()).unwrap_or(u32::MAX);
+        let (read, mut write) = stream.into_split();
+        let mut reader = BufReader::new(read.take(MAX_LINE + 1));
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = match tokio::time::timeout(self.limits.read_timeout, reader.read_line(&mut line)).await {
+                Err(_) => return Ok(()), // idle
+                Ok(r) => r?,
+            };
+            if n == 0 {
+                return Ok(());
+            }
+            let too_long = n as u64 > MAX_LINE;
+            let last = !line.ends_with('\n'); // EOF after a request without a newline
+            let reply = if too_long {
+                refuse(ErrorKind::InvalidConfig, "pedido demasiado largo")
+            } else {
+                match serde_json::from_str::<Request>(line.trim_end()) {
+                    Ok(req) => self.request(uid, req).await,
+                    Err(_) => refuse(ErrorKind::InvalidConfig, "pedido inválido"),
+                }
+            };
+            let mut out = serde_json::to_vec(&reply).unwrap_or_default();
+            out.push(b'\n');
+            write.write_all(&out).await?;
+            if too_long || last {
+                return Ok(());
+            }
+            // The `take` limit is per connection: renew it for the next request.
+            reader.get_mut().set_limit(MAX_LINE + 1);
+        }
+    }
+
+    async fn request(&self, uid: u32, req: Request) -> Reply {
+        let mut session = self.session.lock().await;
+        if let Some(owner) = session.owner {
+            if uid != 0 && uid != owner {
+                return refuse(ErrorKind::Permission, "El túnel lo maneja otra sesión de este equipo.");
+            }
+        }
+        match req {
+            Request::Up { config } => {
+                let cfg = match TunnelConfig::from_wire(&config) {
+                    Ok(c) => c,
+                    Err(e) => return Reply::Error { kind: e.kind, message: e.message },
+                };
+                if cfg.listen_port.is_some_and(|p| p < 1024) {
+                    return refuse(ErrorKind::InvalidConfig, "listen_port: tiene que ser 1024 o más");
+                }
+                let hub = cfg.server_public_key.as_str().to_owned();
+                from_result(self.backend.up(&cfg).await, |()| {
+                    *session = Session { owner: Some(uid), hub: Some(hub) };
+                    Reply::Ok
+                })
+            }
+            Request::Down => from_result(self.backend.down().await, |()| {
+                *session = Session::default();
+                Reply::Ok
+            }),
+            Request::Stats => from_result(self.backend.stats().await, |s| {
+                Reply::Stats(s.map(|s| WireStats { rx_bytes: s.rx_bytes, tx_bytes: s.tx_bytes, last_handshake_secs: s.last_handshake_secs }))
+            }),
+            Request::PeerHandshakes => from_result(self.backend.peer_handshakes().await, Reply::Handshakes),
+            Request::Mesh { action } => match MeshAction::from_wire(&action) {
+                Ok(a) => {
+                    let key = match &a {
+                        MeshAction::Probe { public_key, .. } | MeshAction::Route { public_key, .. } | MeshAction::Remove { public_key } => public_key,
+                    };
+                    if session.hub.as_deref() == Some(key.as_str()) {
+                        return refuse(ErrorKind::InvalidConfig, "el mesh no puede tocar el enlace con el hub");
+                    }
+                    from_result(self.backend.apply_mesh(&a).await, |()| Reply::Ok)
+                }
+                Err(e) => Reply::Error { kind: e.kind, message: e.message },
+            },
+        }
     }
 }
 
@@ -103,24 +207,6 @@ fn from_result<T>(r: Result<T>, ok: impl FnOnce(T) -> Reply) -> Reply {
     match r {
         Ok(v) => ok(v),
         Err(e) => Reply::Error { kind: e.kind, message: e.message },
-    }
-}
-
-async fn dispatch(req: Request, backend: &dyn TunnelBackend) -> Reply {
-    match req {
-        Request::Up { config } => match TunnelConfig::from_wire(&config) {
-            Ok(cfg) => from_result(backend.up(&cfg).await, |()| Reply::Ok),
-            Err(e) => Reply::Error { kind: e.kind, message: e.message },
-        },
-        Request::Down => from_result(backend.down().await, |()| Reply::Ok),
-        Request::Stats => from_result(backend.stats().await, |s| {
-            Reply::Stats(s.map(|s| WireStats { rx_bytes: s.rx_bytes, tx_bytes: s.tx_bytes, last_handshake_secs: s.last_handshake_secs }))
-        }),
-        Request::PeerHandshakes => from_result(backend.peer_handshakes().await, Reply::Handshakes),
-        Request::Mesh { action } => match MeshAction::from_wire(&action) {
-            Ok(a) => from_result(backend.apply_mesh(&a).await, |()| Reply::Ok),
-            Err(e) => Reply::Error { kind: e.kind, message: e.message },
-        },
     }
 }
 
@@ -211,5 +297,109 @@ impl TunnelBackend for HelperBackend {
             Reply::Ok => Ok(()),
             _ => Err(unexpected()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tunnel::mock::MockBackend;
+    use serde_json::json;
+
+    const K1: &str = "YAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmk=";
+    const K2: &str = "xTIBA5rboUvnH4htodjb6e697QjLERt1NAB4mZqp8Dg=";
+    const K3: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
+
+    fn up(port: Option<u16>) -> Request {
+        let mut t = crate::wgconf::ServerConfig::from_json(&json!({
+            "peer": {"private_key": K1, "address": "100.79.0.6/32"},
+            "server": {"public_key": K2, "endpoint": "vpn.example.com:51820"},
+        }))
+        .unwrap()
+        .tunnel;
+        t.listen_port = port;
+        Request::Up { config: t.to_wire() }
+    }
+
+    fn mesh(key: &str) -> Request {
+        Request::Mesh { action: WireMesh::Remove { public_key: key.into() } }
+    }
+
+    fn kind(r: &Reply) -> Option<ErrorKind> {
+        match r {
+            Reply::Error { kind, .. } => Some(*kind),
+            _ => None,
+        }
+    }
+
+    fn server() -> (Server, Arc<MockBackend>) {
+        let mock = Arc::new(MockBackend::default());
+        (Server::new(mock.clone(), Limits::default()), mock)
+    }
+
+    #[tokio::test]
+    async fn only_whoever_brought_the_tunnel_up_controls_it() {
+        let (s, mock) = server();
+        assert_eq!(kind(&s.request(1000, up(None)).await), None);
+        // Another member of the group can neither take it over nor tear it down nor read it.
+        for req in [up(None), Request::Down, Request::Stats, Request::PeerHandshakes, mesh(K3)] {
+            assert_eq!(kind(&s.request(1001, req).await), Some(ErrorKind::Permission));
+        }
+        assert!(mock.is_up());
+        // The owner and root can.
+        assert_eq!(kind(&s.request(1000, Request::Stats).await), None);
+        assert_eq!(kind(&s.request(0, Request::Stats).await), None);
+        assert_eq!(kind(&s.request(1000, Request::Down).await), None);
+        // Once it is down, anyone in the group may bring it up.
+        assert_eq!(kind(&s.request(1001, up(None)).await), None);
+    }
+
+    #[tokio::test]
+    async fn the_mesh_cannot_touch_the_hub_peer() {
+        let (s, _) = server();
+        s.request(1000, up(None)).await;
+        assert_eq!(kind(&s.request(1000, mesh(K2)).await), Some(ErrorKind::InvalidConfig));
+        assert_eq!(kind(&s.request(1000, mesh(K3)).await), None);
+    }
+
+    #[tokio::test]
+    async fn privileged_listen_ports_are_refused() {
+        let (s, mock) = server();
+        assert_eq!(kind(&s.request(1000, up(Some(53))).await), Some(ErrorKind::InvalidConfig));
+        assert!(!mock.is_up());
+        assert_eq!(kind(&s.request(1000, up(Some(51821))).await), None);
+    }
+
+    #[tokio::test]
+    async fn idle_connections_are_dropped_and_do_not_lock_others_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("h.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let mock = Arc::new(MockBackend::default());
+        let limits = Limits { max_connections: 2, read_timeout: Duration::from_millis(200) };
+        let s = Arc::new(Server::new(mock, limits));
+        tokio::spawn(s.clone().serve(listener));
+        // Two idle clients take every slot...
+        let _a = UnixStream::connect(&path).await.unwrap();
+        let _b = UnixStream::connect(&path).await.unwrap();
+        // ...and a real request still gets through once they time out.
+        let started = std::time::Instant::now();
+        let r = tokio::time::timeout(Duration::from_secs(5), HelperBackend::new(path.clone()).stats()).await;
+        assert!(matches!(r, Ok(Ok(None))), "{r:?}");
+        assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    #[tokio::test]
+    async fn a_last_request_without_newline_is_still_answered() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("h.sock");
+        let s = Arc::new(Server::new(Arc::new(MockBackend::default()), Limits::default()));
+        tokio::spawn(s.serve(UnixListener::bind(&path).unwrap()));
+        let mut c = UnixStream::connect(&path).await.unwrap();
+        c.write_all(br#"{"op": "stats"}"#).await.unwrap();
+        c.shutdown().await.unwrap();
+        let mut out = String::new();
+        BufReader::new(c).read_line(&mut out).await.unwrap();
+        assert!(out.contains("stats"), "{out}");
     }
 }

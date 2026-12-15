@@ -12,8 +12,14 @@ RestartSec=2
 NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectHome=yes
+# yes, not full: resolvconf (openresolv) writes /etc/resolv.conf
+ProtectSystem=yes
+# no: wg-quick sets src_valid_mark for full tunnel
 ProtectKernelTunables=no
 ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6
+LockPersonality=yes
+LimitNOFILE=4096
 
 [Install]
 WantedBy=multi-user.target

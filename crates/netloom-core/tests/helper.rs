@@ -14,6 +14,7 @@ use tokio::net::{UnixListener, UnixStream};
 
 const K1: &str = "YAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmk=";
 const K2: &str = "xTIBA5rboUvnH4htodjb6e697QjLERt1NAB4mZqp8Dg=";
+const K3: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
 
 fn tunnel() -> TunnelConfig {
     ServerConfig::from_json(&json!({
@@ -51,7 +52,7 @@ async fn the_app_drives_the_tunnel_through_the_helper() {
     assert!(helper.stats().await.unwrap().is_some());
 
     let probe = MeshAction::Probe {
-        public_key: K2.into(),
+        public_key: K3.into(),
         endpoint: "1.2.3.4:51821".parse().unwrap(),
         keepalive: 5,
         preshared_key: Some(WgKey::parse("k", K1).unwrap()),

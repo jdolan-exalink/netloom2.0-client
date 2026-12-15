@@ -224,6 +224,16 @@ impl TunnelConfig {
     }
 
     pub fn from_wire(w: &WireTunnel) -> Result<Self> {
+        for (field, len, max) in [
+            ("addresses", w.addresses.len(), 16),
+            ("allowed_ips", w.allowed_ips.len(), 1024),
+            ("dns", w.dns.len(), 16),
+            ("dns_search", w.dns_search.len(), 32),
+        ] {
+            if len > max {
+                return Err(invalid(format!("{field}: demasiados ({len}, máximo {max})")));
+            }
+        }
         let addresses = parse_nets("addresses", &w.addresses, false)?;
         if addresses.is_empty() {
             return Err(invalid("addresses vacío"));
@@ -587,6 +597,27 @@ mod tests {
         let mut w = sample_tunnel().to_wire();
         w.endpoint = "vpn.example.com".into();
         assert!(TunnelConfig::from_wire(&w).is_err(), "endpoint without port");
+    }
+
+    #[test]
+    fn wire_lists_are_bounded() {
+        let w = sample_tunnel().to_wire();
+        let many = |n: usize, f: &dyn Fn(usize) -> String| (0..n).map(f).collect::<Vec<_>>();
+        let mut a = w.clone();
+        a.addresses = many(17, &|i| format!("10.1.{i}.1/32"));
+        assert!(TunnelConfig::from_wire(&a).is_err(), "addresses");
+        let mut a = w.clone();
+        a.allowed_ips = many(1025, &|i| format!("10.{}.{}.0/24", i / 256, i % 256));
+        assert!(TunnelConfig::from_wire(&a).is_err(), "allowed_ips");
+        let mut a = w.clone();
+        a.dns = many(17, &|i| format!("10.0.0.{i}"));
+        assert!(TunnelConfig::from_wire(&a).is_err(), "dns");
+        let mut a = w.clone();
+        a.dns_search = many(33, &|i| format!("d{i}.example"));
+        assert!(TunnelConfig::from_wire(&a).is_err(), "dns_search");
+        let mut a = w;
+        a.allowed_ips = many(1024, &|i| format!("10.{}.{}.0/24", i / 256, i % 256));
+        assert!(TunnelConfig::from_wire(&a).is_ok(), "1024 routes are fine");
     }
 
     #[test]

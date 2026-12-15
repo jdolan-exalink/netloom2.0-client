@@ -66,6 +66,14 @@ impl WgQuickBackend {
 impl TunnelBackend for WgQuickBackend {
     async fn up(&self, cfg: &TunnelConfig) -> Result<()> {
         self.down().await?;
+        // wg-quick sets DNS through `resolvconf`, which stock Ubuntu/Debian with systemd-resolved
+        // lack: then the tunnel goes up without the DNS line and it is set with resolvectl.
+        let via_resolved = !cfg.dns.is_empty() && !on_path("resolvconf") && on_path("resolvectl");
+        let conf_cfg = if via_resolved {
+            TunnelConfig { dns: Vec::new(), dns_search: Vec::new(), ..cfg.clone() }
+        } else {
+            cfg.clone()
+        };
         std::fs::create_dir_all(&self.tunnel_dir)?;
         std::fs::set_permissions(&self.tunnel_dir, std::fs::Permissions::from_mode(0o700))?;
         let path = self.conf_path();
@@ -77,18 +85,31 @@ impl TunnelBackend for WgQuickBackend {
                 .truncate(true)
                 .mode(0o600)
                 .open(&path)?;
-            f.write_all(cfg.to_conf().as_bytes())?;
+            f.write_all(conf_cfg.to_conf().as_bytes())?;
         }
         let p = path.to_string_lossy().to_string();
         let out = Self::run("wg-quick", &["up", &p]).await?;
         if !out.status.success() {
+            let _ = std::fs::remove_file(&path); // a failed `up` leaves nothing for the next `down`
             let err = String::from_utf8_lossy(&out.stderr);
             let kind = if err.contains("root") || err.contains("Operation not permitted") {
                 ErrorKind::Permission
             } else {
                 ErrorKind::Tunnel
             };
-            return Err(Error::new(kind, format!("wg-quick up falló: {}", err.lines().last().unwrap_or(""))));
+            return Err(Error::new(kind, format!("wg-quick up falló: {}", wg_quick_error(&err))));
+        }
+        if via_resolved {
+            let iface = self.real_interface();
+            for args in resolvectl_commands(&iface, &cfg.dns, &cfg.dns_search) {
+                let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+                let out = Self::run("resolvectl", &refs).await?;
+                if !out.status.success() {
+                    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+                    let _ = self.down().await;
+                    return Err(Error::new(ErrorKind::Tunnel, format!("resolvectl falló: {}", wg_quick_error(&err))));
+                }
+            }
         }
         *self.hub_key.lock().unwrap() = Some(cfg.server_public_key.as_str().to_owned());
         Ok(())
@@ -135,5 +156,63 @@ impl TunnelBackend for WgQuickBackend {
 
     fn describe(&self) -> String {
         "wg-quick".into()
+    }
+}
+
+fn on_path(program: &str) -> bool {
+    std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).any(|d| d.join(program).is_file()))
+        .unwrap_or(false)
+        || ["/usr/sbin", "/sbin"].iter().any(|d| std::path::Path::new(d).join(program).is_file())
+}
+
+/// systemd-resolved: the tunnel's DNS answers every name ("~."), plus the search domains.
+pub(crate) fn resolvectl_commands(iface: &str, dns: &[std::net::IpAddr], search: &[String]) -> Vec<Vec<String>> {
+    let mut set_dns = vec!["dns".to_owned(), iface.to_owned()];
+    set_dns.extend(dns.iter().map(ToString::to_string));
+    let mut domains = vec!["domain".to_owned(), iface.to_owned(), "~.".to_owned()];
+    domains.extend(search.iter().cloned());
+    vec![set_dns, domains, vec!["default-route".to_owned(), iface.to_owned(), "true".to_owned()]]
+}
+
+/// The line of a wg-quick failure that says what went wrong (not the rollback that follows).
+pub(crate) fn wg_quick_error(stderr: &str) -> String {
+    let lines: Vec<&str> = stderr.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let telling = ["not found", "rror", "denied", "No such", "Invalid", "invalid", "failed", "Cannot"];
+    lines
+        .iter()
+        .find(|l| !l.starts_with("[#]") && telling.iter().any(|t| l.contains(t)))
+        .or_else(|| lines.iter().rev().find(|l| !l.starts_with("[#]")))
+        .or(lines.last())
+        .map(|l| l.to_string())
+        .unwrap_or_else(|| "sin detalle".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolved_gets_the_tunnel_dns_for_every_name() {
+        let dns = ["10.0.0.53".parse().unwrap(), "fd00::53".parse().unwrap()];
+        let cmds = resolvectl_commands("netloom0", &dns, &["empresa.local".to_owned()]);
+        assert_eq!(
+            cmds,
+            vec![
+                vec!["dns", "netloom0", "10.0.0.53", "fd00::53"],
+                // "~." routes every query here, like wg-quick's exclusive resolvconf; plus the search domains.
+                vec!["domain", "netloom0", "~.", "empresa.local"],
+                vec!["default-route", "netloom0", "true"],
+            ]
+        );
+    }
+
+    #[test]
+    fn the_useful_line_of_a_wg_quick_failure() {
+        let stderr = "[#] ip link add netloom0 type wireguard\n[#] wg setconf netloom0 /dev/fd/63\n\
+                      /usr/bin/wg-quick: line 32: resolvconf: command not found\n[#] ip link delete dev netloom0\n";
+        assert_eq!(wg_quick_error(stderr), "/usr/bin/wg-quick: line 32: resolvconf: command not found");
+        assert_eq!(wg_quick_error("[#] a\nsomething odd\n"), "something odd");
+        assert_eq!(wg_quick_error(""), "sin detalle");
     }
 }
