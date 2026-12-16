@@ -1,6 +1,7 @@
 //! Backends que levantan el túnel WireGuard en cada sistema operativo.
 
 use crate::error::{Error, ErrorKind, Result};
+use crate::firewall::InboundRule;
 use crate::mesh::MeshAction;
 use crate::wgconf::TunnelConfig;
 use async_trait::async_trait;
@@ -47,6 +48,12 @@ pub trait TunnelBackend: Send + Sync {
     /// Aplica un cambio de enlace directo del mesh sobre la interfaz ya levantada.
     async fn apply_mesh(&self, _action: &MeshAction) -> Result<()> {
         Err(Error::new(ErrorKind::Unsupported, "Este backend no soporta mesh."))
+    }
+    /// Reglas `inbound` del mesh con el firewall local: reemplaza todas las anteriores de una
+    /// vez. `Err` si no se pudieron aplicar (entonces el equipo no dice que filtra). Se quitan
+    /// con [`TunnelBackend::down`].
+    async fn apply_inbound(&self, _rules: &[InboundRule]) -> Result<()> {
+        Err(Error::new(ErrorKind::Unsupported, "Este equipo no puede aplicar las reglas del mesh con un firewall local."))
     }
 }
 

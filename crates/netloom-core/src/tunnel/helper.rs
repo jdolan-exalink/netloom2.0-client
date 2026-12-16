@@ -7,6 +7,7 @@
 
 use super::{TunnelBackend, TunnelStats};
 use crate::error::{Error, ErrorKind, Result};
+use crate::firewall::{InboundRule, WireInbound};
 use crate::mesh::{MeshAction, WireMesh};
 use crate::wgconf::{TunnelConfig, WireTunnel};
 use async_trait::async_trait;
@@ -31,6 +32,9 @@ enum Request {
     Stats,
     PeerHandshakes,
     Mesh { action: WireMesh },
+    /// Reglas `inbound` del mesh (nftables). Una app vieja no lo manda; un helper viejo lo
+    /// rechaza como pedido inválido y la app sigue sin firewall local.
+    Inbound { rules: Vec<WireInbound> },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -195,6 +199,11 @@ impl Server {
                 }
                 Err(e) => Reply::Error { kind: e.kind, message: e.message },
             },
+            Request::Inbound { rules } => match crate::firewall::from_wire(&rules) {
+                // Solo filtra lo que entra por el túnel desde IPs de pares: nunca abre nada.
+                Ok(r) => from_result(self.backend.apply_inbound(&r).await, |()| Reply::Ok),
+                Err(e) => Reply::Error { kind: e.kind, message: e.message },
+            },
         }
     }
 }
@@ -298,6 +307,13 @@ impl TunnelBackend for HelperBackend {
             _ => Err(unexpected()),
         }
     }
+
+    async fn apply_inbound(&self, rules: &[InboundRule]) -> Result<()> {
+        match self.call(&Request::Inbound { rules: crate::firewall::to_wire(rules) }).await? {
+            Reply::Ok => Ok(()),
+            _ => Err(unexpected()),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -342,7 +358,7 @@ mod tests {
         let (s, mock) = server();
         assert_eq!(kind(&s.request(1000, up(None)).await), None);
         // Another member of the group can neither take it over nor tear it down nor read it.
-        for req in [up(None), Request::Down, Request::Stats, Request::PeerHandshakes, mesh(K3)] {
+        for req in [up(None), Request::Down, Request::Stats, Request::PeerHandshakes, mesh(K3), Request::Inbound { rules: vec![] }] {
             assert_eq!(kind(&s.request(1001, req).await), Some(ErrorKind::Permission));
         }
         assert!(mock.is_up());
@@ -360,6 +376,20 @@ mod tests {
         s.request(1000, up(None)).await;
         assert_eq!(kind(&s.request(1000, mesh(K2)).await), Some(ErrorKind::InvalidConfig));
         assert_eq!(kind(&s.request(1000, mesh(K3)).await), None);
+    }
+
+    #[tokio::test]
+    async fn inbound_rules_are_validated_and_applied() {
+        let (s, mock) = server();
+        s.request(1000, up(None)).await;
+        let ok = Request::Inbound { rules: vec![WireInbound { tunnel_ip: "100.79.0.9".into(), all: false, rules: vec![] }] };
+        assert_eq!(kind(&s.request(1000, ok).await), None);
+        assert_eq!(mock.inbound().unwrap().len(), 1);
+        let bad = Request::Inbound { rules: vec![WireInbound { tunnel_ip: "100.79.0.9 drop".into(), all: true, rules: vec![] }] };
+        assert_eq!(kind(&s.request(1000, bad).await), Some(ErrorKind::InvalidConfig));
+        // Un pedido que un helper viejo no conoce se rechaza sin cortar la conexión.
+        let raw: std::result::Result<Request, _> = serde_json::from_str(r#"{"op": "inbound", "rules": [{"tunnel_ip": "x"}]}"#);
+        assert!(raw.is_err());
     }
 
     #[tokio::test]

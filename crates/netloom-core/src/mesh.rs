@@ -42,6 +42,8 @@ pub struct MeshPeer {
     pub keepalive: u16,
     /// Clave precompartida del par (post-cuántico): el servidor la manda si ambos extremos la soportan.
     pub preshared_key: Option<WgKey>,
+    /// Qué puede abrir este par en el equipo (`inbound`); lo aplica el firewall local.
+    pub inbound: crate::firewall::Access,
 }
 
 /// Respuesta de `GET /mesh`, validada. Los pares inválidos se descartan con aviso.
@@ -107,7 +109,8 @@ fn parse_peer(v: &Value) -> Result<MeshPeer> {
         Some(k) if !k.trim().is_empty() => Some(WgKey::parse("mesh.preshared_key", k)?),
         _ => None,
     };
-    Ok(MeshPeer { peer_id, name, public_key, tunnel_ip, endpoints, keepalive, preshared_key })
+    let inbound = crate::firewall::Access::from_json(v.get("inbound"));
+    Ok(MeshPeer { peer_id, name, public_key, tunnel_ip, endpoints, keepalive, preshared_key, inbound })
 }
 
 /// Cambio a aplicar en la interfaz WireGuard.
@@ -344,6 +347,20 @@ impl Mesh {
     }
 }
 
+/// Candidatos para `POST /mesh/candidates`: los de las placas de red y, al final, la dirección
+/// pública del puerto de WireGuard que dio STUN (`srflx`), si no está repetida. Va última: el
+/// hub ya pasa primero la dirección que él ve, que suele ser la misma.
+pub fn with_srflx(mut host: Vec<String>, srflx: Option<SocketAddr>) -> Vec<String> {
+    if let Some(a) = srflx.filter(|a| a.port() != 0 && !a.ip().is_unspecified() && !a.ip().is_loopback()) {
+        let s = a.to_string();
+        if !host.contains(&s) {
+            host.truncate(7);
+            host.push(s);
+        }
+    }
+    host
+}
+
 /// Endpoints locales a reportar como candidatos: IPv4 de las placas de red, sin loopback,
 /// link-local ni direcciones que caen dentro de las redes de la VPN.
 pub fn local_candidates(local_ips: &[IpAddr], vpn_nets: &[ipnet::IpNet], port: u16) -> Vec<String> {
@@ -558,6 +575,33 @@ mod tests {
         assert_eq!(r.actions[0], MeshAction::Remove { public_key: KA.into() });
         assert!(matches!(&r.actions[1], MeshAction::Probe { public_key, .. } if public_key == KB));
         assert_eq!(m.clear(), vec![MeshAction::Remove { public_key: KB.into() }]);
+    }
+
+    #[test]
+    fn inbound_is_parsed_with_each_peer() {
+        use crate::firewall::{Access, PortRange, Proto};
+        let p = MeshPlan::from_json(&json!({"enabled": true, "peers": [
+            {"peer_id": 1, "name": "a", "public_key": KA, "tunnel_ip": "100.169.0.2", "endpoints": ["1.2.3.4:5"],
+             "inbound": {"all": false, "rules": [{"protocol": "tcp", "port_start": 22, "port_end": 22}]}},
+            {"peer_id": 2, "name": "b", "public_key": KB, "tunnel_ip": "100.169.0.3", "endpoints": ["1.2.3.4:6"]}
+        ]}))
+        .unwrap();
+        assert_eq!(p.peers[0].inbound, Access::Ports(vec![PortRange { protocol: Proto::Tcp, port_start: 22, port_end: 22 }]));
+        assert_eq!(p.peers[1].inbound, Access::All, "sin inbound (servidor viejo): todo");
+    }
+
+    #[test]
+    fn srflx_goes_last_and_only_once() {
+        let host = vec!["192.168.1.20:51821".to_owned()];
+        let pub_: SocketAddr = "203.0.113.7:51821".parse().unwrap();
+        assert_eq!(with_srflx(host.clone(), Some(pub_)), vec!["192.168.1.20:51821", "203.0.113.7:51821"]);
+        assert_eq!(with_srflx(host.clone(), None), host);
+        assert_eq!(with_srflx(vec!["203.0.113.7:51821".into()], Some(pub_)), vec!["203.0.113.7:51821"]);
+        // Máximo 8 (el servidor descarta el resto): el srflx reemplaza al último.
+        let many: Vec<String> = (1..=8).map(|i| format!("10.0.0.{i}:51821")).collect();
+        let out = with_srflx(many, Some(pub_));
+        assert_eq!(out.len(), 8);
+        assert_eq!(out[7], "203.0.113.7:51821");
     }
 
     #[test]

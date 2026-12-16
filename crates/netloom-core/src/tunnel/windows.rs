@@ -23,11 +23,41 @@ pub struct WindowsBackend {
     tunnel_dir: PathBuf,
     /// Clave pública del hub, para distinguirlo de los peers del mesh en `wg show`.
     hub_key: Mutex<Option<String>>,
+    /// Puede haber reglas del mesh en el Firewall de Windows (también de una ejecución anterior).
+    firewall_dirty: std::sync::atomic::AtomicBool,
 }
 
 impl WindowsBackend {
     pub fn new(tunnel_dir: PathBuf) -> Self {
-        Self { tunnel_dir, hub_key: Mutex::new(None) }
+        Self { tunnel_dir, hub_key: Mutex::new(None), firewall_dirty: std::sync::atomic::AtomicBool::new(true) }
+    }
+
+    /// Corre un script de PowerShell desde un archivo en la carpeta del túnel (solo
+    /// Administradores y SYSTEM). El archivo se borra siempre. Devuelve la salida.
+    async fn powershell(&self, script: &str) -> Result<String> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        self.prepare_dir().await?;
+        let path = self.tunnel_dir.join(format!("mesh-fw-{}-{}.ps1", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
+        struct Guard(PathBuf);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        tokio::fs::write(&path, script).await?;
+        let guard = Guard(path);
+        let file = guard.0.to_string_lossy().to_string();
+        let out = Self::run(
+            Path::new("powershell.exe"),
+            &["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", &file],
+        )
+        .await?;
+        drop(guard);
+        if !out.status.success() {
+            return Err(tool_error("PowerShell (firewall)", &out));
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     }
 
     async fn dump(&self) -> Result<Option<String>> {
@@ -142,6 +172,11 @@ impl TunnelBackend for WindowsBackend {
     }
 
     async fn down(&self) -> Result<()> {
+        if self.firewall_dirty.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            if let Err(e) = self.powershell(&crate::firewall::windows_teardown_script()).await {
+                tracing::warn!("[firewall] no se pudieron quitar las reglas del mesh: {e}");
+            }
+        }
         if Self::service_exists().await {
             if let Ok(wg) = Self::wireguard_exe() {
                 let _ = Self::run(&wg, &["/uninstalltunnelservice", INTERFACE]).await;
@@ -191,6 +226,20 @@ impl TunnelBackend for WindowsBackend {
             return Err(tool_error("wg set", &out));
         }
         Ok(())
+    }
+
+    /// Reglas de bloqueo del Firewall de Windows en el grupo «NetLoom mesh», limitadas a la
+    /// interfaz del túnel. La app corre como Administrador (instala el servicio del túnel), así
+    /// que puede crearlas; WFP directo no hace falta para esto. Si el firewall está apagado para
+    /// la red del túnel, las reglas no sirven: se devuelve error y el equipo no dice que filtra.
+    async fn apply_inbound(&self, rules: &[crate::firewall::InboundRule]) -> Result<()> {
+        self.firewall_dirty.store(true, std::sync::atomic::Ordering::SeqCst);
+        let out = self.powershell(&crate::firewall::windows_script(INTERFACE, rules)).await?;
+        if out.lines().any(|l| l.trim() == crate::firewall::WINDOWS_OK) {
+            Ok(())
+        } else {
+            Err(Error::new(ErrorKind::Unsupported, "El Firewall de Windows está apagado para la red del túnel: las reglas del mesh no se aplican."))
+        }
     }
 
     fn describe(&self) -> String {

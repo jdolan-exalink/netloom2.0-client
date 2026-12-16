@@ -17,11 +17,38 @@ use tokio::process::Command;
 pub struct WgQuickBackend {
     tunnel_dir: PathBuf,
     hub_key: Mutex<Option<String>>,
+    /// Puede haber una tabla nftables del mesh (también una que quedó de una ejecución anterior).
+    firewall_dirty: std::sync::atomic::AtomicBool,
 }
 
 impl WgQuickBackend {
     pub fn new(tunnel_dir: PathBuf) -> Self {
-        Self { tunnel_dir, hub_key: Mutex::new(None) }
+        Self { tunnel_dir, hub_key: Mutex::new(None), firewall_dirty: std::sync::atomic::AtomicBool::new(cfg!(target_os = "linux")) }
+    }
+
+    /// `program` con `input` por stdin (para `nft -f -`).
+    async fn run_with_input(program: &str, args: &[&str], input: &str) -> Result<std::process::Output> {
+        use tokio::io::AsyncWriteExt;
+        let mut cmd = Command::new(program);
+        cmd.args(args)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        let mut child = cmd.spawn().map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                Error::new(ErrorKind::Unsupported, format!("No se encontró '{program}'."))
+            } else {
+                e.into()
+            }
+        })?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(input.as_bytes()).await?;
+        }
+        tokio::time::timeout(Duration::from_secs(30), child.wait_with_output())
+            .await
+            .map_err(|_| Error::new(ErrorKind::Tunnel, format!("{program} no respondió")))?
+            .map_err(Into::into)
     }
 
     async fn dump(&self) -> Option<String> {
@@ -116,6 +143,9 @@ impl TunnelBackend for WgQuickBackend {
     }
 
     async fn down(&self) -> Result<()> {
+        if self.firewall_dirty.swap(false, std::sync::atomic::Ordering::SeqCst) && on_path("nft") {
+            let _ = Self::run("nft", &crate::firewall::nft_teardown_args()).await;
+        }
         let path = self.conf_path();
         if path.exists() {
             let p = path.to_string_lossy().to_string();
@@ -150,6 +180,22 @@ impl TunnelBackend for WgQuickBackend {
         if !out.status.success() {
             let err = String::from_utf8_lossy(&out.stderr);
             return Err(Error::new(ErrorKind::Tunnel, format!("wg set falló: {}", err.lines().last().unwrap_or(""))));
+        }
+        Ok(())
+    }
+
+    /// Linux: una tabla nftables propia, cargada de una vez (`nft -f -` es atómico). macOS: no
+    /// hay (pf queda pendiente), así que el equipo no dice que filtra.
+    async fn apply_inbound(&self, rules: &[crate::firewall::InboundRule]) -> Result<()> {
+        if !cfg!(target_os = "linux") || !on_path("nft") {
+            return Err(Error::new(ErrorKind::Unsupported, "Sin nftables: las reglas del mesh no se pueden aplicar en el equipo."));
+        }
+        self.firewall_dirty.store(true, std::sync::atomic::Ordering::SeqCst);
+        let script = crate::firewall::nft_script(&self.real_interface(), rules);
+        let out = Self::run_with_input("nft", &["-f", "-"], &script).await?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr);
+            return Err(Error::new(ErrorKind::Tunnel, format!("nft falló: {}", err.lines().next().unwrap_or(""))));
         }
         Ok(())
     }

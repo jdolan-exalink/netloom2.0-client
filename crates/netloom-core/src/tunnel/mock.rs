@@ -2,6 +2,7 @@
 
 use super::{TunnelBackend, TunnelStats};
 use crate::error::{Error, ErrorKind, Result};
+use crate::firewall::InboundRule;
 use crate::mesh::MeshAction;
 use std::collections::HashMap;
 use crate::wgconf::TunnelConfig;
@@ -16,6 +17,8 @@ struct State {
     up_calls: u32,
     /// Peers directos del mesh: clave → (endpoint, con ruta /32).
     mesh: HashMap<String, (String, bool)>,
+    /// Reglas `inbound` aplicadas (firewall local); `None`: sin tabla.
+    inbound: Option<Vec<InboundRule>>,
 }
 
 /// Simula WireGuard: el handshake llega `handshake_after` después de `up`.
@@ -28,6 +31,12 @@ pub struct MockBackend {
     /// Claves de peers del mesh que "responden" el handshake (simula NAT atravesable).
     pub mesh_reachable: Mutex<Vec<String>>,
     pub mesh_log: Mutex<Vec<MeshAction>>,
+    /// La red bloquea UDP: solo hay handshake si el hub apunta al relay local (127.0.0.1).
+    pub udp_blocked: Mutex<bool>,
+    /// El firewall local no se puede aplicar (sin nft, helper viejo, firewall apagado).
+    pub fail_inbound: Mutex<bool>,
+    /// Cuántas veces se aplicaron reglas `inbound`.
+    pub inbound_calls: Mutex<u32>,
 }
 
 impl Default for MockBackend {
@@ -39,6 +48,9 @@ impl Default for MockBackend {
             dropped: Mutex::new(false),
             mesh_reachable: Mutex::default(),
             mesh_log: Mutex::default(),
+            udp_blocked: Mutex::new(false),
+            fail_inbound: Mutex::new(false),
+            inbound_calls: Mutex::new(0),
         }
     }
 }
@@ -68,6 +80,10 @@ impl MockBackend {
     pub fn restore_link(&self) {
         *self.dropped.lock().unwrap() = false;
     }
+    /// Reglas `inbound` vigentes.
+    pub fn inbound(&self) -> Option<Vec<InboundRule>> {
+        self.state.lock().unwrap().inbound.clone()
+    }
 }
 
 #[async_trait]
@@ -81,6 +97,7 @@ impl TunnelBackend for MockBackend {
         s.conf = Some(cfg.to_conf());
         s.up_calls += 1;
         s.mesh.clear();
+        s.inbound = None; // como los backends reales: `up` baja todo primero
         Ok(())
     }
 
@@ -89,6 +106,16 @@ impl TunnelBackend for MockBackend {
         s.up_since = None;
         s.conf = None;
         s.mesh.clear();
+        s.inbound = None;
+        Ok(())
+    }
+
+    async fn apply_inbound(&self, rules: &[InboundRule]) -> Result<()> {
+        *self.inbound_calls.lock().unwrap() += 1;
+        if *self.fail_inbound.lock().unwrap() {
+            return Err(Error::new(ErrorKind::Unsupported, "sin firewall (simulado)"));
+        }
+        self.state.lock().unwrap().inbound = Some(crate::firewall::normalize(rules.to_vec()));
         Ok(())
     }
 
@@ -125,7 +152,10 @@ impl TunnelBackend for MockBackend {
         let s = self.state.lock().unwrap();
         let Some(since) = s.up_since else { return Ok(None) };
         let elapsed = since.elapsed();
-        let hs = if *self.dropped.lock().unwrap() {
+        let via_relay = s.conf.as_deref().is_some_and(|c| c.contains("Endpoint = 127.0.0.1:"));
+        let hs = if *self.udp_blocked.lock().unwrap() && !via_relay {
+            None
+        } else if *self.dropped.lock().unwrap() {
             // Sin respuesta del servidor: el último handshake envejece sin parar.
             Some(elapsed.as_secs() + 1_000)
         } else {
