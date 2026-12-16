@@ -5,6 +5,34 @@ MAYOR.MENOR iguales y el patch libre en cada repo; cada release lleva el mismo t
 repos ([changelog del servidor](https://github.com/jdolan-exalink/netloom2.0/blob/main/CHANGELOG.md)).
 Lo más nuevo, primero.
 
+## Sin publicar
+
+### Agregado
+- **Vencimiento de sesión** (necesita servidor con la función; ver `docs/CLIENT_API.md`
+  «Session expiry» del servidor):
+  - Lee `session_expired` en `GET /config`, en el delta y en la respuesta del latido, y el 401
+    «Device session expired». Con la sesión vencida la app baja el túnel, borra la sesión **y la
+    contraseña guardada** del nodo y muestra «Tu sesión venció, volvé a iniciar sesión» en la
+    pantalla de login (error nuevo `session_expired`).
+  - No vuelve a entrar sola con la contraseña guardada ni reintenta: espera a que la persona la
+    escriba. Así no hay un bucle de logins y el pedido del administrador se cumple.
+  - Guarda `session_expires_at` (login y config) y avisa en el pie cuando falta menos de un día.
+- **Postura: redes locales** (`local_networks` en el latido): la dirección y el prefijo de cada
+  interfaz, llevados a red (`192.168.1.23/24` → `192.168.1.0/24`), sin la interfaz ni las
+  direcciones del túnel, loopback, link-local ni multicast; sin repetidos, ordenadas y como
+  máximo 32. Windows, Linux, macOS y Android (todas leen las interfaces igual).
+- **Postura: procesos** (`processes` en el latido): la app guarda la lista que pide el servidor
+  (`posture.processes` de `GET /config` y de cada respuesta del latido; la más nueva gana) y
+  contesta `{texto pedido: corre}` para exactamente esos textos, como máximo 64. Un texto con
+  `\` o `/` es una ruta completa; si no, un nombre. En Windows sin distinguir mayúsculas, con o
+  sin `.exe` (Toolhelp32 y `QueryFullProcessImageNameW`); en Linux exacto (`/proc`). macOS
+  todavía no los lee y no los manda (sin dato).
+
+### Compatibilidad
+- Un servidor que no manda estos campos funciona igual: la sesión no vence, no se mandan
+  procesos y las redes locales van igual (el servidor viejo las ignora). Las sesiones guardadas
+  por versiones anteriores se siguen leyendo.
+
 ## 2.1.1 (2026-12-15)
 
 ### Agregado

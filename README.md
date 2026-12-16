@@ -39,13 +39,27 @@ latido, guarda qué versión usa cada equipo.
 - **DNS:** IPs y dominios de búsqueda que manda el servidor, validados. Se muestran en el pie.
 - **Mesh:** enlaces WireGuard directos entre equipos; si no hay camino directo, el tráfico sigue por el hub.
 - **Aviso de versión:** versión del servidor en el pie y aviso si hay que actualizar.
+- **Vencimiento de sesión:** si el servidor da por vencida la sesión del equipo, la app baja el
+  túnel, borra la sesión y la contraseña guardadas del nodo y muestra «Tu sesión venció, volvé a
+  iniciar sesión» en la pantalla de login. Avisa en el pie cuando falta menos de un día.
+- **Postura ampliada en el latido:** redes locales del equipo (`local_networks`) y los procesos
+  que pide el servidor (`processes`, en Windows y Linux).
 
 ## Qué falta frente al servidor 2.1
 
 El servidor 2.1 trae cosas que este cliente todavía no usa:
 
 - **Refresh tokens** (`POST /refresh`): cuando vence el token (1 h) el cliente vuelve a hacer
-  login con la contraseña guardada en vez de renovar la sesión.
+  login con la contraseña guardada en vez de renovar la sesión. Ese login cuenta como un inicio
+  de sesión nuevo para el **vencimiento de sesión**, así que con la app abierta la sesión se
+  renueva sola cada hora: en la práctica el vencimiento solo corta cuando el administrador lo
+  fuerza («pedir un nuevo inicio de sesión»). Para que venza por tiempo hace falta pasar a
+  `/refresh` y no guardar la contraseña.
+- **Canal de eventos** (`GET /events`, WebSocket): la app no lo abre. Se entera de
+  `session_revoked` / `session_expired` y de una lista de procesos nueva
+  (`config_changed` con `posture_processes`) por el latido, cada 10 s, y por el sync de cada 60 s.
+- **Procesos en macOS:** falta leer la lista de procesos (queda «sin dato»). Android y iOS no
+  los mandan (el servidor no se los pide a los teléfonos).
 - **Claves de alta** (`POST /enroll`): para equipos sin persona. Hoy eso lo hace el agente que viene con el servidor.
 - **Claves generadas en el equipo y rotación** (`public_key` en el login, `POST /rotate-key`):
   hoy la clave privada la genera el servidor.
@@ -88,7 +102,9 @@ Android (prueba de concepto): ver [docs/ANDROID.md](docs/ANDROID.md).
 | `dns` (IPs y dominio) por equipo o global | `DNS = ip, ip, dominio` en el túnel; también acepta `dns_domains` / `vpn_domain` si vienen. Se muestra en el pie |
 | Mesh: `/mesh/candidates`, `GET /mesh`, `/mesh/status` | Puerto UDP fijo (51821, configurable). Cada 10 s: candidatos → pares autorizados → prueba directa → reporte. Ver abajo |
 | `GET /settings` informa `server_version` y `min_client_version` (2.1) | Muestra la versión del servidor en el pie y avisa «Actualizá el cliente» si quedó por debajo. Conecta igual |
-| `/refresh`, `/enroll`, `/rotate-key`, STUN, relay 7773 (2.1) | Todavía no (ver [Qué falta](#qué-falta-frente-al-servidor-21)) |
+| Vencimiento de sesión: `session_expired` en config, delta y latido; `session_expires_at` en login y config | Baja el túnel, borra sesión y contraseña del nodo y vuelve al login con «Tu sesión venció, volvé a iniciar sesión». No entra solo. Aviso en el pie con menos de 24 h |
+| Postura: `local_networks` y `processes` (lista en `posture.processes` de la config y de cada latido) | Redes de las interfaces (sin túnel, loopback ni link-local; como red, máx. 32) y `{proceso: corre}` para exactamente lo pedido (máx. 64). Windows y Linux; macOS sin dato |
+| `/refresh`, `/enroll`, `/rotate-key`, `/events`, STUN, relay 7773 (2.1) | Todavía no (ver [Qué falta](#qué-falta-frente-al-servidor-21)) |
 
 ### Cómo funciona el mesh en el cliente
 
