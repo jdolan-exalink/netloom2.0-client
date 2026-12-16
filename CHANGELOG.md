@@ -5,6 +5,71 @@ MAYOR.MENOR iguales y el patch libre en cada repo; cada release lleva el mismo t
 repos ([changelog del servidor](https://github.com/jdolan-exalink/netloom2.0/blob/main/CHANGELOG.md)).
 Lo más nuevo, primero.
 
+## Sin publicar
+
+### Agregado
+- **Vencimiento de sesión** (necesita servidor con la función; ver `docs/CLIENT_API.md`
+  «Session expiry» del servidor):
+  - Lee `session_expired` en `GET /config`, en el delta y en la respuesta del latido, y el 401
+    «Device session expired». Con la sesión vencida la app baja el túnel, borra la sesión **y la
+    contraseña guardada** del nodo y muestra «Tu sesión venció, volvé a iniciar sesión» en la
+    pantalla de login (error nuevo `session_expired`).
+  - No vuelve a entrar sola con la contraseña guardada ni reintenta: espera a que la persona la
+    escriba. Así no hay un bucle de logins y el pedido del administrador se cumple.
+  - Guarda `session_expires_at` (login y config) y avisa en el pie cuando falta menos de un día.
+- **Postura: redes locales** (`local_networks` en el latido): la dirección y el prefijo de cada
+  interfaz, llevados a red (`192.168.1.23/24` → `192.168.1.0/24`), sin la interfaz ni las
+  direcciones del túnel, loopback, link-local ni multicast; sin repetidos, ordenadas y como
+  máximo 32. Windows, Linux, macOS y Android (todas leen las interfaces igual).
+- **Postura: procesos** (`processes` en el latido): la app guarda la lista que pide el servidor
+  (`posture.processes` de `GET /config` y de cada respuesta del latido; la más nueva gana) y
+  contesta `{texto pedido: corre}` para exactamente esos textos, como máximo 64. Un texto con
+  `\` o `/` es una ruta completa; si no, un nombre. En Windows sin distinguir mayúsculas, con o
+  sin `.exe` (Toolhelp32 y `QueryFullProcessImageNameW`); en Linux exacto (`/proc`). macOS
+  todavía no los lee y no los manda (sin dato).
+
+- **STUN** (servidor 2.1 con `stun_port` en `/settings`): tipo de NAT (`cone`, `symmetric`,
+  `blocked`, `unknown`) en `POST /mesh/candidates` (`nat_type`), medido al conectar desde el
+  puerto de WireGuard (antes de levantar el túnel) y después cada 5 min y al cambiar de red
+  desde un puerto efímero. La dirección pública del puerto de WireGuard va como candidato más.
+  Codificación STUN propia (`stun.rs`) con tests: XOR-MAPPED-ADDRESS IPv4/IPv6, transacción,
+  vector del RFC 5769.
+- **Relay TLS** (`relay_port`, TCP 7773): sin handshake por UDP en 10 s, el túnel con el hub va
+  por el relay (proxy UDP en `127.0.0.1`, TLS con la huella fijada del nodo, saludo
+  `NLRELAY1 <token> [<peer_id>]`, frames de 2 bytes de largo). Cada 5 min (con backoff hasta 1 h)
+  prueba si UDP volvió y vuelve. La interfaz muestra «Conectado por relay».
+- **Firewall local del mesh:** aplica las reglas `inbound` de `GET /mesh` (nftables en Linux,
+  por `netloom-helper`; Firewall de Windows) y lo informa con `firewall: true`. Así el servidor
+  arma enlaces directos también entre equipos con acceso parcial. Sin firewall (macOS, sin nft,
+  helper viejo o firewall de Windows apagado) los pares con acceso parcial siguen por el hub.
+- Interfaz: cada equipo del mesh como Directo, Probando, Por servidor o Por relay; tipo de NAT
+  de este equipo y si el firewall local está activo.
+- **Refresh tokens** (`POST /refresh`): la sesión guarda el `refresh_token` de login, `/refresh`
+  y `/enroll` (rota en cada uso). Con el token vencido la app renueva por `/refresh`; un 401 ahí
+  es «Tu sesión venció, volvé a iniciar sesión» y **nunca** se prueba con la contraseña guardada.
+
+### Corregido
+- El login silencioso de cada hora anulaba el vencimiento de sesión: ahora renueva con
+  `/refresh` (la contraseña solo con un servidor 2.0 sin `/refresh`).
+- nftables: el filtro del mesh cuelga de `prerouting` (prioridad -150, antes del DNAT) y no de
+  `input`, así filtra también lo reenviado y lo publicado con DNAT.
+- Relay: el nombre del hub se resuelve antes de levantar el túnel y el proxy se conecta a esas
+  IPs (son las que salen de los AllowedIPs); el proxy solo acepta y le contesta al puerto del
+  túnel. En Windows con túnel completo no se usa el relay (apagaría el kill switch de WireGuard).
+- Firewall del mesh: se verifica en cada vuelta que las reglas sigan; si faltan se reponen y,
+  si no se puede, se quitan los enlaces directos. Al desconectar se quitan después de bajar la
+  interfaz y, si falla, se reintenta en el próximo `down`.
+- Windows: PowerShell con `-EncodedCommand` (sin archivo `.ps1` en disco, en varias llamadas si
+  hay muchas reglas) y rutas de sistema por carpetas conocidas, no por variables de entorno.
+
+### Compatibilidad
+- Un servidor que no manda estos campos funciona igual: la sesión no vence, no se mandan
+  procesos y las redes locales van igual (el servidor viejo las ignora). Las sesiones guardadas
+  por versiones anteriores se siguen leyendo.
+- Sin `stun_port` ni `relay_port` (servidor 2.0 o con STUN/relay apagados) no hay STUN ni relay
+  y la conexión se comporta como antes. `firewall` y `nat_type` en `/mesh/candidates` los ignora
+  un servidor 2.0. Un `netloom-helper` viejo rechaza las reglas y la app sigue sin firewall local.
+
 ## 2.1.1 (2026-12-15)
 
 ### Agregado

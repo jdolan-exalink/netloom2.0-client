@@ -23,11 +23,26 @@ pub struct WindowsBackend {
     tunnel_dir: PathBuf,
     /// Clave pública del hub, para distinguirlo de los peers del mesh en `wg show`.
     hub_key: Mutex<Option<String>>,
+    /// Puede haber reglas del mesh en el Firewall de Windows (también de una ejecución anterior).
+    firewall_dirty: std::sync::atomic::AtomicBool,
 }
 
 impl WindowsBackend {
     pub fn new(tunnel_dir: PathBuf) -> Self {
-        Self { tunnel_dir, hub_key: Mutex::new(None) }
+        Self { tunnel_dir, hub_key: Mutex::new(None), firewall_dirty: std::sync::atomic::AtomicBool::new(true) }
+    }
+
+    /// Corre un script de PowerShell con `-EncodedCommand`: no pasa por ningún archivo que otro
+    /// proceso pueda cambiar entre que se escribe y se ejecuta. `powershell.exe` sale de
+    /// System32 (carpeta conocida), no del PATH. Devuelve la salida.
+    async fn powershell(script: &str) -> Result<String> {
+        let exe = system_tool(r"WindowsPowerShell\v1.0\powershell.exe");
+        let encoded = crate::firewall::powershell_encoded(script);
+        let out = Self::run(&exe, &["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", &encoded]).await?;
+        if !out.status.success() {
+            return Err(tool_error("PowerShell (firewall)", &out));
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     }
 
     async fn dump(&self) -> Result<Option<String>> {
@@ -54,10 +69,10 @@ impl WindowsBackend {
                 candidates.push(dir.join("wireguard").join(name));
             }
         }
-        for var in ["ProgramFiles", "ProgramW6432"] {
-            if let Some(pf) = std::env::var_os(var) {
-                candidates.push(PathBuf::from(pf).join("WireGuard").join(name));
-            }
+        // Program Files del sistema (carpeta conocida), no de %ProgramFiles%: lo que se ejecuta
+        // como Administrador no puede salir de una variable que cambia quien lanza la app.
+        if let Some(pf) = crate::paths::known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_ProgramFiles) {
+            candidates.push(pf.join("WireGuard").join(name));
         }
         candidates.into_iter().find(|p| p.is_file())
     }
@@ -81,7 +96,7 @@ impl WindowsBackend {
     }
 
     async fn service_exists() -> bool {
-        match Self::run(Path::new("sc.exe"), &["query", &Self::service_name()]).await {
+        match Self::run(&system_tool("sc.exe"), &["query", &Self::service_name()]).await {
             Ok(out) => out.status.code() != Some(ERROR_SERVICE_DOES_NOT_EXIST),
             Err(_) => false,
         }
@@ -104,7 +119,7 @@ impl WindowsBackend {
         tokio::fs::create_dir_all(&self.tunnel_dir).await?;
         let dir = self.tunnel_dir.to_string_lossy().to_string();
         let out = Self::run(
-            Path::new("icacls.exe"),
+            &system_tool("icacls.exe"),
             &[&dir, "/inheritance:r", "/grant:r", "*S-1-5-32-544:(OI)(CI)F", "*S-1-5-18:(OI)(CI)F"],
         )
         .await?;
@@ -113,6 +128,13 @@ impl WindowsBackend {
         }
         Ok(())
     }
+}
+
+/// Programa de System32 (carpeta conocida del sistema, no `%SystemRoot%` ni el PATH).
+fn system_tool(rel: &str) -> PathBuf {
+    crate::paths::known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_System)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows\System32"))
+        .join(rel)
 }
 
 fn tool_error(what: &str, out: &std::process::Output) -> Error {
@@ -149,9 +171,9 @@ impl TunnelBackend for WindowsBackend {
             if !Self::wait_service_gone(Duration::from_secs(8)).await {
                 // Último recurso, directo contra el Service Control Manager.
                 let svc = Self::service_name();
-                let _ = Self::run(Path::new("sc.exe"), &["stop", &svc]).await;
+                let _ = Self::run(&system_tool("sc.exe"), &["stop", &svc]).await;
                 let _ = Self::wait_service_gone(Duration::from_secs(5)).await;
-                let _ = Self::run(Path::new("sc.exe"), &["delete", &svc]).await;
+                let _ = Self::run(&system_tool("sc.exe"), &["delete", &svc]).await;
                 if !Self::wait_service_gone(Duration::from_secs(5)).await {
                     return Err(Error::new(ErrorKind::Tunnel, "No se pudo detener el servicio del túnel."));
                 }
@@ -159,6 +181,14 @@ impl TunnelBackend for WindowsBackend {
         }
         let _ = tokio::fs::remove_file(self.conf_path()).await;
         *self.hub_key.lock().unwrap() = None;
+        // Las reglas se quitan recién con el túnel abajo (nunca un túnel sin su filtro). Si no se
+        // pudieron quitar, quedan marcadas para el próximo `down`.
+        if self.firewall_dirty.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            if let Err(e) = Self::powershell(&crate::firewall::windows_teardown_script()).await {
+                self.firewall_dirty.store(true, std::sync::atomic::Ordering::SeqCst);
+                tracing::warn!("[firewall] no se pudieron quitar las reglas del mesh: {e}");
+            }
+        }
         Ok(())
     }
 
@@ -191,6 +221,30 @@ impl TunnelBackend for WindowsBackend {
             return Err(tool_error("wg set", &out));
         }
         Ok(())
+    }
+
+    /// Reglas de bloqueo del Firewall de Windows en el grupo «NetLoom mesh», limitadas a la
+    /// interfaz del túnel. La app corre como Administrador (instala el servicio del túnel), así
+    /// que puede crearlas; WFP directo no hace falta para esto. Si el firewall está apagado para
+    /// la red del túnel, las reglas no sirven: se devuelve error y el equipo no dice que filtra.
+    async fn apply_inbound(&self, rules: &[crate::firewall::InboundRule]) -> Result<()> {
+        self.firewall_dirty.store(true, std::sync::atomic::Ordering::SeqCst);
+        // Varios scripts si hay muchas reglas (límite de la línea de comandos); en orden.
+        let mut out = String::new();
+        for chunk in crate::firewall::windows_scripts(INTERFACE, rules) {
+            out = Self::powershell(&chunk).await?;
+        }
+        if out.lines().any(|l| l.trim() == crate::firewall::WINDOWS_OK) {
+            Ok(())
+        } else {
+            Err(Error::new(ErrorKind::Unsupported, "El Firewall de Windows está apagado para la red del túnel: las reglas del mesh no se aplican."))
+        }
+    }
+
+    /// La regla marca del grupo sigue ahí (nadie borró las reglas por fuera).
+    async fn inbound_present(&self) -> Result<bool> {
+        let out = Self::powershell(&crate::firewall::windows_present_script()).await?;
+        Ok(out.lines().any(|l| l.trim() == crate::firewall::WINDOWS_OK))
     }
 
     fn describe(&self) -> String {

@@ -100,8 +100,10 @@ export function mockBackend(): Backend {
       set({
         state: "connected", profile_id: p.id, profile_name: p.name, tunnel_ip: "100.79.0.6",
         endpoint: "vpn.netloom.io:51820", since_unix: since, routes, full_tunnel: p.routing.full_tunnel, mtu: p.mtu_override ?? 1380, notes, rx_rate: rxRate, tx_rate: txRate, server_version: "2.1.0", update_required: null,
+        session_expires_at: new Date((since + 20 * 3600) * 1000).toISOString(),
         dns: ["100.79.0.1", "empresa.local"], revision: 5,
-        mesh: { server_enabled: true, disabled_locally: !p.mesh, listen_port: p.mesh ? p.mesh_listen_port : null, links: links.map((l) => ({ ...l })) },
+        via_relay: false,
+        mesh: { server_enabled: true, disabled_locally: !p.mesh, listen_port: p.mesh ? p.mesh_listen_port : null, links: links.map((l) => ({ ...l })), nat_type: "cone", firewall: true },
         stats: { rx_bytes: Math.round(rx), tx_bytes: Math.round(tx), last_handshake_secs: Math.floor((Date.now() / 1000 - since) % 120) },
       });
     };

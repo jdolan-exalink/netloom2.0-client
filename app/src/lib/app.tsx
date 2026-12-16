@@ -82,6 +82,12 @@ export function AppProvider({ children }: { children: ReactNode }) {
     setState(s.state);
   }, [be]);
 
+  // Sesión vencida: el núcleo borró la contraseña guardada; el login tiene que pedirla.
+  const expired = state.state === "failed" && state.kind === "session_expired";
+  useEffect(() => {
+    if (expired) void refresh();
+  }, [expired, refresh]);
+
   const run = useCallback(
     async <T,>(fn: (b: Backend) => Promise<T>, ok?: string) => {
       if (!be) return undefined;

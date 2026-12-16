@@ -47,11 +47,36 @@ impl AppPaths {
     }
 }
 
+/// Carpeta conocida de Windows, preguntada al sistema (`SHGetKnownFolderPath`) y no a las
+/// variables de entorno, que cualquiera que lance la app puede cambiar. Lo que corre con
+/// privilegios (la carpeta del túnel, WireGuard, PowerShell) sale de acá.
+#[cfg(windows)]
+pub(crate) fn known_folder(id: &windows_sys::core::GUID) -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::Com::CoTaskMemFree;
+    use windows_sys::Win32::UI::Shell::SHGetKnownFolderPath;
+    let mut p: windows_sys::core::PWSTR = std::ptr::null_mut();
+    // SAFETY: `id` es un GUID válido, `p` recibe un buffer que reserva el sistema y se libera
+    // con CoTaskMemFree (también si falla).
+    let hr = unsafe { SHGetKnownFolderPath(id, 0, std::ptr::null_mut(), &mut p) };
+    let out = if hr >= 0 && !p.is_null() {
+        // SAFETY: el sistema devuelve un texto UTF-16 terminado en 0.
+        let len = (0..).take_while(|&i| unsafe { *p.add(i) } != 0).count();
+        let wide = unsafe { std::slice::from_raw_parts(p, len) };
+        Some(PathBuf::from(std::ffi::OsString::from_wide(wide)))
+    } else {
+        None
+    };
+    if !p.is_null() {
+        // SAFETY: `p` lo reservó SHGetKnownFolderPath.
+        unsafe { CoTaskMemFree(p as *const core::ffi::c_void) };
+    }
+    out
+}
+
 #[cfg(windows)]
 fn default_tunnel_dir() -> PathBuf {
-    let base = std::env::var_os("ProgramData")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
+    let base = known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_ProgramData).unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
     base.join("NETLoom").join("tunnel")
 }
 
