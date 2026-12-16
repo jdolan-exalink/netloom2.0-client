@@ -37,6 +37,11 @@ pub struct MockBackend {
     pub fail_inbound: Mutex<bool>,
     /// Cuántas veces se aplicaron reglas `inbound`.
     pub inbound_calls: Mutex<u32>,
+    /// Lo que pasó, en orden, entre reglas y enlaces del mesh: `rules [ips]`, `probe k`,
+    /// `route k`, `remove k`. Para probar «reglas antes que enlaces» y al revés.
+    pub ops: Mutex<Vec<String>>,
+    /// Aplicar reglas otra vez falla (después de que alguien las borró por fuera).
+    pub fail_reapply: Mutex<bool>,
 }
 
 impl Default for MockBackend {
@@ -51,6 +56,8 @@ impl Default for MockBackend {
             udp_blocked: Mutex::new(false),
             fail_inbound: Mutex::new(false),
             inbound_calls: Mutex::new(0),
+            ops: Mutex::default(),
+            fail_reapply: Mutex::new(false),
         }
     }
 }
@@ -84,6 +91,13 @@ impl MockBackend {
     pub fn inbound(&self) -> Option<Vec<InboundRule>> {
         self.state.lock().unwrap().inbound.clone()
     }
+    /// Alguien borra la tabla/las reglas por fuera (`nft flush ruleset`, otra herramienta).
+    pub fn clear_inbound_externally(&self) {
+        self.state.lock().unwrap().inbound = None;
+    }
+    pub fn ops(&self) -> Vec<String> {
+        self.ops.lock().unwrap().clone()
+    }
 }
 
 #[async_trait]
@@ -112,11 +126,21 @@ impl TunnelBackend for MockBackend {
 
     async fn apply_inbound(&self, rules: &[InboundRule]) -> Result<()> {
         *self.inbound_calls.lock().unwrap() += 1;
+        if *self.fail_inbound.lock().unwrap() || *self.fail_reapply.lock().unwrap() {
+            return Err(Error::new(ErrorKind::Unsupported, "sin firewall (simulado)"));
+        }
+        let rules = crate::firewall::normalize(rules.to_vec());
+        let ips: Vec<String> = rules.iter().map(|r| r.tunnel_ip.to_string()).collect();
+        self.ops.lock().unwrap().push(format!("rules [{}]", ips.join(",")));
+        self.state.lock().unwrap().inbound = Some(rules);
+        Ok(())
+    }
+
+    async fn inbound_present(&self) -> Result<bool> {
         if *self.fail_inbound.lock().unwrap() {
             return Err(Error::new(ErrorKind::Unsupported, "sin firewall (simulado)"));
         }
-        self.state.lock().unwrap().inbound = Some(crate::firewall::normalize(rules.to_vec()));
-        Ok(())
+        Ok(self.state.lock().unwrap().inbound.is_some())
     }
 
     async fn peer_handshakes(&self) -> Result<HashMap<String, u64>> {
@@ -145,6 +169,12 @@ impl TunnelBackend for MockBackend {
             }
         }
         self.mesh_log.lock().unwrap().push(action.clone());
+        let op = match action {
+            MeshAction::Probe { public_key, .. } => format!("probe {public_key}"),
+            MeshAction::Route { public_key, .. } => format!("route {public_key}"),
+            MeshAction::Remove { public_key } => format!("remove {public_key}"),
+        };
+        self.ops.lock().unwrap().push(op);
         Ok(())
     }
 

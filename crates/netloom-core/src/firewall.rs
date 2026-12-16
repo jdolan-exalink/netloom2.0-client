@@ -9,7 +9,10 @@
 //! Este módulo es puro: valida las reglas y arma el script para cada sistema.
 //!
 //! - **Linux:** una tabla nftables propia (`inet netloom_mesh`), cargada de una vez con
-//!   `nft -f -` (atómico). Lo aplica `netloom-helper` (root); igual que el agente del servidor.
+//!   `nft -f -` (atómico). Lo aplica `netloom-helper` (root). La cadena cuelga de `prerouting`
+//!   con prioridad -150: después de conntrack (-200) y **antes del DNAT** (-100), así ve el
+//!   puerto original y filtra también lo reenviado o publicado con DNAT (puertos de Docker, una
+//!   LAN ruteada detrás del equipo). Un hook `input` solo vería lo que va al propio equipo.
 //! - **Windows:** reglas de bloqueo del Firewall de Windows en el grupo «NetLoom mesh», limitadas
 //!   a la interfaz del túnel y a la IP de cada par. El firewall es *stateful* (las respuestas
 //!   a lo que abre este equipo pasan) y una regla de bloqueo gana a cualquier permiso.
@@ -161,8 +164,8 @@ pub fn nft_script(iface: &str, rules: &[InboundRule]) -> String {
         "table inet {NFT_TABLE} {{}}\n\
          delete table inet {NFT_TABLE}\n\
          table inet {NFT_TABLE} {{\n\
-         \x20 chain input {{\n\
-         \x20   type filter hook input priority filter; policy accept;\n\
+         \x20 chain prerouting {{\n\
+         \x20   type filter hook prerouting priority -150; policy accept;\n\
          {}\n\
          \x20 }}\n\
          }}\n",
@@ -175,21 +178,29 @@ pub fn nft_teardown_args() -> [&'static str; 4] {
     ["delete", "table", "inet", NFT_TABLE]
 }
 
-/// Script de PowerShell para el Firewall de Windows. Borra las reglas del grupo y crea las
-/// nuevas: por cada par con acceso parcial, bloqueo de los puertos TCP/UDP **no** permitidos,
-/// de ICMP y, si no tiene nada, de todo. Al final dice si el firewall está prendido para la red
-/// del túnel (si está apagado las reglas no hacen nada y no hay que decir que se filtra).
+/// Nombre de la regla marca (deshabilitada, no filtra nada): dice que las reglas siguen ahí.
+pub const WINDOWS_MARK: &str = "NetLoom mesh marca";
+/// Largo máximo de cada script de Windows. Va en `-EncodedCommand` (UTF-16LE en base64, ~2,7
+/// veces más largo) y la línea de comandos de Windows admite 32767 caracteres.
+pub const WINDOWS_CHUNK: usize = 8000;
+
+/// Líneas de PowerShell que crean las reglas de bloqueo: por cada par con acceso parcial,
+/// bloqueo de los puertos TCP/UDP **no** permitidos y de ICMP; si no tiene nada, de todo.
 /// Todos los valores van validados (IPs, números): nada del servidor entra como texto libre.
-pub fn windows_script(iface: &str, rules: &[InboundRule]) -> String {
+///
+/// Otros protocolos IP (GRE, ESP, SCTP…) de un par con acceso parcial **no** se bloquean: el
+/// Firewall de Windows no admite «cualquier protocolo menos TCP/UDP/ICMP» y una regla de
+/// bloqueo con `-Protocol Any` taparía también los puertos permitidos. Quedan como los deje
+/// el firewall de Windows (que por defecto no deja entrar conexiones sin una regla que lo permita).
+fn windows_rule_lines(iface: &str, rules: &[InboundRule]) -> Vec<String> {
     let group = WINDOWS_GROUP;
-    let mut s = String::from("$ErrorActionPreference = 'Stop'\n");
-    s.push_str(&format!("Remove-NetFirewallRule -Group '{group}' -ErrorAction SilentlyContinue\n"));
+    let mut out = Vec::new();
     for r in normalize(rules.to_vec()) {
         let Access::Ports(ports) = &r.access else { continue };
         let ip = r.tunnel_ip;
         let common = format!("-Group '{group}' -Direction Inbound -Action Block -InterfaceAlias '{iface}' -RemoteAddress {ip}");
         if ports.is_empty() {
-            s.push_str(&format!("New-NetFirewallRule -DisplayName 'NetLoom mesh {ip}' {common} -Protocol Any | Out-Null\n"));
+            out.push(format!("New-NetFirewallRule -DisplayName 'NetLoom mesh {ip}' {common} -Protocol Any | Out-Null"));
             continue;
         }
         for proto in [Proto::Tcp, Proto::Udp] {
@@ -200,22 +211,68 @@ pub fn windows_script(iface: &str, rules: &[InboundRule]) -> String {
             }
             let list = blocked.iter().map(|(a, b)| format!("'{}'", ports_text(*a, *b))).collect::<Vec<_>>().join(",");
             let name = proto.as_str().to_ascii_uppercase();
-            s.push_str(&format!("New-NetFirewallRule -DisplayName 'NetLoom mesh {ip} {name}' {common} -Protocol {name} -LocalPort {list} | Out-Null\n"));
+            out.push(format!("New-NetFirewallRule -DisplayName 'NetLoom mesh {ip} {name}' {common} -Protocol {name} -LocalPort {list} | Out-Null"));
         }
         let icmp = if ip.is_ipv4() { "ICMPv4" } else { "ICMPv6" };
-        s.push_str(&format!("New-NetFirewallRule -DisplayName 'NetLoom mesh {ip} {icmp}' {common} -Protocol {icmp} | Out-Null\n"));
+        out.push(format!("New-NetFirewallRule -DisplayName 'NetLoom mesh {ip} {icmp}' {common} -Protocol {icmp} | Out-Null"));
     }
-    s.push_str(&format!(
+    out
+}
+
+/// Scripts de PowerShell para el Firewall de Windows, cada uno de a lo sumo [`WINDOWS_CHUNK`]
+/// caracteres, para correr en orden con `-EncodedCommand` (nada se escribe en disco). El primero
+/// borra el grupo y crea la regla marca; el último dice si el firewall está prendido para la red
+/// del túnel (si está apagado las reglas no hacen nada y no hay que decir que se filtra).
+pub fn windows_scripts(iface: &str, rules: &[InboundRule]) -> Vec<String> {
+    let head = "$ErrorActionPreference = 'Stop'\n";
+    let group = WINDOWS_GROUP;
+    let mut first = String::from(head);
+    first.push_str(&format!("Remove-NetFirewallRule -Group '{group}' -ErrorAction SilentlyContinue\n"));
+    first.push_str(&format!(
+        "New-NetFirewallRule -DisplayName '{WINDOWS_MARK}' -Group '{group}' -Direction Inbound -Action Block -Enabled False -InterfaceAlias '{iface}' -RemoteAddress 192.0.2.1 | Out-Null\n"
+    ));
+    let mut chunks = vec![first];
+    for line in windows_rule_lines(iface, rules) {
+        let cur = chunks.last_mut().expect("hay uno");
+        if cur.len() + line.len() + 1 > WINDOWS_CHUNK {
+            chunks.push(format!("{head}{line}\n"));
+        } else {
+            cur.push_str(&line);
+            cur.push('\n');
+        }
+    }
+    let check = format!(
         "$cat = (Get-NetConnectionProfile -InterfaceAlias '{iface}' -ErrorAction SilentlyContinue).NetworkCategory\n\
          $names = if ($cat) {{ @(\"$cat\" -replace 'DomainAuthenticated','Domain') }} else {{ @('Domain','Private','Public') }}\n\
          if (@(Get-NetFirewallProfile -Name $names | Where-Object {{ -not $_.Enabled }}).Count -eq 0) {{ '{WINDOWS_OK}' }} else {{ 'NETLOOM_FW_OFF' }}\n"
-    ));
-    s
+    );
+    let cur = chunks.last_mut().expect("hay uno");
+    if cur.len() + check.len() > WINDOWS_CHUNK {
+        chunks.push(format!("{head}{check}"));
+    } else {
+        cur.push_str(&check);
+    }
+    chunks
 }
 
-/// Script de Windows para quitar todas las reglas de NetLoom.
+/// Script que dice si las reglas del mesh siguen en el Firewall de Windows (la regla marca).
+pub fn windows_present_script() -> String {
+    format!("if (Get-NetFirewallRule -DisplayName '{WINDOWS_MARK}' -ErrorAction SilentlyContinue) {{ '{WINDOWS_OK}' }} else {{ 'NETLOOM_FW_MISSING' }}\n")
+}
+
+/// Script de Windows para quitar todas las reglas de NetLoom. Falla si quedan reglas.
 pub fn windows_teardown_script() -> String {
-    format!("Remove-NetFirewallRule -Group '{WINDOWS_GROUP}' -ErrorAction SilentlyContinue\n")
+    format!(
+        "Remove-NetFirewallRule -Group '{WINDOWS_GROUP}' -ErrorAction SilentlyContinue\n\
+         if (Get-NetFirewallRule -Group '{WINDOWS_GROUP}' -ErrorAction SilentlyContinue) {{ exit 1 }}\n"
+    )
+}
+
+/// `-EncodedCommand` de PowerShell: el script en UTF-16LE y base64.
+pub fn powershell_encoded(script: &str) -> String {
+    use base64::Engine as _;
+    let bytes: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    base64::engine::general_purpose::STANDARD.encode(bytes)
 }
 
 /// Reglas como cruzan el socket del helper de Linux; se validan al llegar.
@@ -311,8 +368,8 @@ mod tests {
             "table inet netloom_mesh {}\n\
              delete table inet netloom_mesh\n\
              table inet netloom_mesh {\n\
-             \x20 chain input {\n\
-             \x20   type filter hook input priority filter; policy accept;\n\
+             \x20 chain prerouting {\n\
+             \x20   type filter hook prerouting priority -150; policy accept;\n\
              \x20   iifname \"netloom0\" ct state established,related accept\n\
              \x20   iifname \"netloom0\" ip saddr 100.169.0.3 accept\n\
              \x20   iifname \"netloom0\" ip saddr 100.169.0.9 tcp dport 22 accept\n\
@@ -324,6 +381,15 @@ mod tests {
         );
         // Sin pares: la tabla queda, vacía (no filtra nada).
         assert!(!nft_script("netloom0", &[]).contains("saddr"));
+        // Antes del DNAT (-100) y después de conntrack (-200): filtra también lo reenviado y
+        // los puertos publicados con DNAT, mirando el puerto original.
+        assert!(s.contains("type filter hook prerouting priority -150;"));
+        // Cada regla que acepta o descarta está atada a la interfaz del túnel y a la IP de un
+        // par (o es la de conexiones ya abiertas): nada de otra interfaz ni del hub se toca.
+        for line in s.lines().filter(|l| (l.contains(" accept") || l.contains(" drop")) && !l.contains("policy")) {
+            assert!(line.trim_start().starts_with("iifname \"netloom0\" "), "{line}");
+            assert!(line.contains(" saddr ") || line.contains("ct state established,related accept"), "{line}");
+        }
     }
 
     #[test]
@@ -347,7 +413,9 @@ mod tests {
 
     #[test]
     fn windows_firewall_script() {
-        let s = windows_script("netloom0", &rules());
+        let chunks = windows_scripts("netloom0", &rules());
+        assert_eq!(chunks.len(), 1);
+        let s = chunks[0].clone();
         assert!(s.starts_with("$ErrorActionPreference = 'Stop'\nRemove-NetFirewallRule -Group 'NetLoom mesh'"));
         // Acceso total: sin reglas.
         assert!(!s.contains("100.169.0.3"));
@@ -362,7 +430,38 @@ mod tests {
         // Sin nada permitido: un bloqueo de todo.
         assert!(s.contains(&format!("{common} -RemoteAddress fd00::5 -Protocol Any | Out-Null\n")));
         assert!(s.trim_end().ends_with("{ 'NETLOOM_FW_OK' } else { 'NETLOOM_FW_OFF' }"));
+        assert!(s.contains("New-NetFirewallRule -DisplayName 'NetLoom mesh marca' -Group 'NetLoom mesh'"));
+        assert!(s.contains("-Enabled False"));
         assert!(windows_teardown_script().contains("Remove-NetFirewallRule -Group 'NetLoom mesh'"));
+        assert!(windows_present_script().contains("'NetLoom mesh marca'"));
+    }
+
+    #[test]
+    fn windows_scripts_fit_the_command_line() {
+        use base64::Engine as _;
+        // 300 pares con acceso parcial: varios scripts, todos dentro del límite de Windows.
+        let many: Vec<InboundRule> = (0..300u32)
+            .map(|i| InboundRule {
+                tunnel_ip: std::net::Ipv4Addr::from(0x64A9_0000 + i + 1).into(),
+                access: Access::Ports(vec![tcp(22, 22), tcp(443, 443)]),
+            })
+            .collect();
+        let chunks = windows_scripts("netloom0", &many);
+        assert!(chunks.len() > 1);
+        for c in &chunks {
+            assert!(c.len() <= WINDOWS_CHUNK, "{}", c.len());
+            assert!(c.starts_with("$ErrorActionPreference = 'Stop'
+"));
+            let encoded = powershell_encoded(c);
+            assert!(encoded.len() + 100 < 32767, "{}", encoded.len());
+        }
+        // El primero borra el grupo; el último dice si el firewall está prendido; cada par entra entero.
+        assert!(chunks[0].contains("Remove-NetFirewallRule"));
+        assert!(chunks.last().unwrap().contains("NETLOOM_FW_OK"));
+        assert_eq!(chunks.iter().map(|c| c.matches("New-NetFirewallRule -DisplayName 'NetLoom mesh 100.").count()).sum::<usize>(), 300 * 3);
+        // UTF-16LE en base64, lo que espera -EncodedCommand.
+        let raw = base64::engine::general_purpose::STANDARD.decode(powershell_encoded("dir ñ")).unwrap();
+        assert_eq!(raw, [b'd', 0, b'i', 0, b'r', 0, b' ', 0, 0xF1, 0]);
     }
 
     #[test]

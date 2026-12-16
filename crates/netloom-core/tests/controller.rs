@@ -53,6 +53,12 @@ struct FakeServer {
     beat_hides_expiry: AtomicBool,
     /// Posturas completas recibidas en los latidos.
     reports: Mutex<Vec<Option<Posture>>>,
+    /// Vida del access token que entrega el login (segundos; 0 = una hora).
+    token_ttl: AtomicI64,
+    /// Respuesta de `/refresh`: 200, 401 o 404.
+    refresh_code: AtomicU32,
+    /// Refresh tokens recibidos.
+    refreshes: Mutex<Vec<String>>,
 }
 
 impl FakeServer {
@@ -91,12 +97,36 @@ impl ControlPlane for FakeServer {
         if self.wrong_password.load(Ordering::SeqCst) || p.expose() != "correcta" {
             return Err(Error::new(ErrorKind::Auth, "Usuario o contraseña incorrectos."));
         }
+        let ttl = match self.token_ttl.load(Ordering::SeqCst) {
+            0 => 3600,
+            t => t,
+        };
         Ok(Session {
             access_token: Secret::new("tok"),
-            expires_at: chrono::Utc::now() + chrono::Duration::hours(1),
+            expires_at: chrono::Utc::now() + chrono::Duration::seconds(ttl),
             peer_id: Some("7".into()),
             session_expires_at: None,
+            refresh_token: Some(Secret::new("r0")),
         })
+    }
+    async fn refresh(&self, rt: &Secret) -> netloom_core::error::Result<Session> {
+        let n = {
+            let mut r = self.refreshes.lock().unwrap();
+            r.push(rt.expose().to_owned());
+            r.len()
+        };
+        match self.refresh_code.load(Ordering::SeqCst) {
+            401 => Err(Error::new(ErrorKind::SessionExpired, "Tu sesión venció, volvé a iniciar sesión.")),
+            404 => Err(Error::new(ErrorKind::Unsupported, "sin /refresh")),
+            // Rota el refresh token; device_id puede venir null en /refresh.
+            _ => Ok(Session {
+                access_token: Secret::new(format!("tok{n}")),
+                expires_at: chrono::Utc::now() + chrono::Duration::hours(1),
+                peer_id: None,
+                session_expires_at: None,
+                refresh_token: Some(Secret::new(format!("r{n}"))),
+            }),
+        }
     }
     async fn fetch_config(&self, _s: &Session) -> netloom_core::error::Result<Value> {
         Ok(self.config())
@@ -158,10 +188,16 @@ struct FakeNat {
     stun_calls: Mutex<Vec<Option<u16>>>,
     relays: Mutex<Vec<RelayRequest>>,
     relay_fails: AtomicBool,
+    resolves: AtomicU32,
 }
 
 #[async_trait]
 impl NatTraversal for FakeNat {
+    /// El nombre del hub "resuelve" a 203.0.113.1 (y se cuenta: tiene que ser antes del túnel).
+    async fn resolve(&self, _host: &str, port: u16) -> netloom_core::error::Result<Vec<std::net::SocketAddr>> {
+        self.resolves.fetch_add(1, Ordering::SeqCst);
+        Ok(vec![std::net::SocketAddr::new("203.0.113.1".parse().unwrap(), port)])
+    }
     async fn stun(&self, _host: &str, _port: u16, local_port: Option<u16>) -> StunReport {
         self.stun_calls.lock().unwrap().push(local_port);
         *self.stun.lock().unwrap()
@@ -170,8 +206,10 @@ impl NatTraversal for FakeNat {
         if self.relay_fails.load(Ordering::SeqCst) {
             return Err(Error::new(ErrorKind::Network, "sin relay"));
         }
+        let remote_ips = req.addrs.iter().map(|a| a.ip()).collect();
+        let wg_port = req.wg_port;
         self.relays.lock().unwrap().push(req);
-        Ok(RelayHandle { local: "127.0.0.1:40000".parse().unwrap(), remote_ips: vec!["203.0.113.1".parse().unwrap()], guard: Box::new(()) })
+        Ok(RelayHandle { local: "127.0.0.1:40000".parse().unwrap(), wg_port, remote_ips, guard: Box::new(()) })
     }
 }
 
@@ -620,7 +658,13 @@ async fn blocked_udp_connects_through_the_relay_and_returns_to_udp() {
     assert!(conf.contains("Endpoint = 127.0.0.1:40000\n"), "{conf}");
     let relays = h.nat.relays.lock().unwrap().clone();
     assert_eq!(relays.len(), 1);
-    assert_eq!((relays[0].host.as_str(), relays[0].port, relays[0].peer_id), ("vpn.example.com", 7773, Some(7)));
+    assert_eq!((relays[0].host.as_str(), relays[0].peer_id), ("vpn.example.com", Some(7)));
+    // Resuelto antes del túnel, una sola vez; el proxy se conecta a esa IP y es la que sale de
+    // los AllowedIPs. El túnel escucha en un puerto fijo: el único que acepta el proxy.
+    assert_eq!(relays[0].addrs, ["203.0.113.1:7773".parse().unwrap()]);
+    assert_eq!(h.nat.resolves.load(Ordering::SeqCst), 1);
+    assert!(relays[0].wg_port > 0);
+    assert!(conf.contains(&format!("ListenPort = {}\n", relays[0].wg_port)), "{conf}");
     // Por el relay no hay UDP: el servidor no ofrece enlaces directos.
     tokio::time::sleep(Duration::from_secs(12)).await;
     assert_eq!(h.server.full_candidates.lock().unwrap().last().unwrap().nat_type, NatType::Blocked);
@@ -787,4 +831,124 @@ async fn without_local_firewall_restricted_peers_stay_on_the_hub() {
     assert_eq!(info.mesh.links.iter().map(|l| l.peer_id).collect::<Vec<_>>(), vec![11]);
     assert!(!h.backend.mesh_peers().contains_key(MESH_B), "nunca se arma un enlace sin su filtro");
     assert!(h.server.full_candidates.lock().unwrap().iter().all(|c| !c.firewall));
+}
+
+fn two_direct(s: &ConnState) -> bool {
+    matches!(s, ConnState::Connected(i) if i.mesh.links.iter().filter(|l| l.mode == LinkMode::Direct).count() == 2)
+}
+
+fn pos(ops: &[String], what: &str) -> usize {
+    ops.iter().position(|o| o == what).unwrap_or_else(|| panic!("falta «{what}» en {ops:?}"))
+}
+
+#[tokio::test(start_paused = true)]
+async fn rules_go_in_before_links_and_links_leave_before_rules_shrink() {
+    let h = harness("correcta");
+    restricted_plan(&h);
+    h.backend.mesh_reachable.lock().unwrap().extend([MESH_A.to_string(), MESH_B.to_string()]);
+    h.handle.connect();
+    wait_for(&h.handle, two_direct, Duration::from_secs(60)).await;
+    let ops = h.backend.ops();
+    // El filtro de bruno está antes que su enlace.
+    assert!(pos(&ops, "rules [100.79.0.11,100.79.0.12]") < pos(&ops, &format!("probe {MESH_B}")), "{ops:?}");
+    // Bruno sale del plan: primero se va su enlace, después se achican las reglas.
+    let start = ops.len();
+    *h.server.mesh.lock().unwrap() = Some(json!({"enabled": true, "peers": [
+        {"peer_id": 11, "name": "ana", "public_key": MESH_A, "tunnel_ip": "100.79.0.11", "endpoints": ["190.2.10.4:51821"],
+         "inbound": {"all": true, "rules": []}}
+    ]}));
+    wait_for(&h.handle, |s| matches!(s, ConnState::Connected(i) if i.mesh.links.len() == 1), Duration::from_secs(60)).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let ops = h.backend.ops()[start..].to_vec();
+    assert!(pos(&ops, &format!("remove {MESH_B}")) < pos(&ops, "rules [100.79.0.11]"), "{ops:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn firewall_rules_removed_from_outside_are_put_back() {
+    let h = harness("correcta");
+    restricted_plan(&h);
+    h.backend.mesh_reachable.lock().unwrap().extend([MESH_A.to_string(), MESH_B.to_string()]);
+    h.handle.connect();
+    wait_for(&h.handle, two_direct, Duration::from_secs(60)).await;
+    // Alguien hace `nft flush ruleset`: en la próxima ronda se reponen las mismas reglas.
+    h.backend.clear_inbound_externally();
+    tokio::time::sleep(Duration::from_secs(120)).await;
+    assert_eq!(h.backend.inbound().map(|r| r.len()), Some(2));
+    let ConnState::Connected(info) = h.handle.current() else { panic!("desconectado") };
+    assert!(info.mesh.firewall);
+    assert!(two_direct(&h.handle.current()));
+}
+
+#[tokio::test(start_paused = true)]
+async fn firewall_that_cannot_be_put_back_drops_the_restricted_links() {
+    let h = harness("correcta");
+    restricted_plan(&h);
+    h.backend.mesh_reachable.lock().unwrap().extend([MESH_A.to_string(), MESH_B.to_string()]);
+    h.handle.connect();
+    wait_for(&h.handle, two_direct, Duration::from_secs(60)).await;
+    h.backend.clear_inbound_externally();
+    *h.backend.fail_reapply.lock().unwrap() = true;
+    wait_for(&h.handle, |s| matches!(s, ConnState::Connected(i) if !i.mesh.firewall), Duration::from_secs(120)).await;
+    tokio::time::sleep(Duration::from_secs(120)).await;
+    // Sin filtro, bruno (acceso parcial) vuelve al hub y el equipo deja de decir que filtra.
+    assert!(!h.backend.mesh_peers().contains_key(MESH_B), "un enlace con acceso parcial sin su filtro");
+    assert!(!h.server.full_candidates.lock().unwrap().last().unwrap().firewall);
+    let ConnState::Connected(info) = h.handle.current() else { panic!("desconectado") };
+    assert_eq!(info.mesh.links.iter().map(|l| l.peer_id).collect::<Vec<_>>(), vec![11]);
+}
+
+// ── Renovación del token: /refresh, nunca la contraseña ──
+
+fn stale_token_harness(code: u32) -> Harness {
+    let h = harness("correcta");
+    // El login entrega un token ya "vencido" (menos del minuto de margen): el próximo latido renueva.
+    h.server.token_ttl.store(30, Ordering::SeqCst);
+    h.server.refresh_code.store(code, Ordering::SeqCst);
+    h
+}
+
+#[tokio::test(start_paused = true)]
+async fn stale_token_is_refreshed_instead_of_logging_in() {
+    let h = stale_token_harness(200);
+    h.handle.connect();
+    wait_for(&h.handle, connected, Duration::from_secs(60)).await;
+    tokio::time::sleep(Duration::from_secs(25)).await;
+    assert_eq!(h.server.logins.load(Ordering::SeqCst), 1, "sin login con la contraseña guardada");
+    let refreshes = h.server.refreshes.lock().unwrap().clone();
+    assert_eq!(refreshes.first().map(String::as_str), Some("r0"));
+    // El token renovado dura una hora: no se vuelve a renovar en cada latido.
+    assert_eq!(refreshes.len(), 1, "{refreshes:?}");
+    // La sesión guardada tiene el refresh token rotado y conserva el id del equipo.
+    let pid = h.store.lock().unwrap().active().unwrap().id;
+    let raw = h.secrets.get(pid, SecretKind::Session).unwrap().unwrap();
+    let saved: Session = serde_json::from_str(raw.expose()).unwrap();
+    assert_eq!(saved.refresh_token.as_ref().map(|t| t.expose()), Some("r1"));
+    assert_eq!(saved.peer_id.as_deref(), Some("7"));
+    assert!(connected(&h.handle.current()));
+}
+
+#[tokio::test(start_paused = true)]
+async fn refresh_rejected_means_sign_in_again_without_using_the_password() {
+    let h = stale_token_harness(401);
+    h.handle.connect();
+    let s = wait_for(&h.handle, |s| failed_kind(s).is_some(), Duration::from_secs(60)).await;
+    assert_eq!(failed_kind(&s), Some(ErrorKind::SessionExpired));
+    assert_eq!(h.server.logins.load(Ordering::SeqCst), 1, "nunca vuelve a la contraseña");
+    assert!(!h.backend.is_up());
+    let pid = h.store.lock().unwrap().active().unwrap().id;
+    assert!(h.secrets.get(pid, SecretKind::Password).unwrap().is_none());
+    assert!(h.secrets.get(pid, SecretKind::Session).unwrap().is_none());
+    tokio::time::sleep(Duration::from_secs(300)).await;
+    assert_eq!(h.server.logins.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn server_without_refresh_falls_back_to_the_password() {
+    let h = stale_token_harness(404);
+    h.handle.connect();
+    wait_for(&h.handle, connected, Duration::from_secs(60)).await;
+    tokio::time::sleep(Duration::from_secs(12)).await;
+    assert!(!h.server.refreshes.lock().unwrap().is_empty());
+    assert!(h.server.logins.load(Ordering::SeqCst) >= 2, "servidor 2.0: login con contraseña");
+    assert!(connected(&h.handle.current()));
 }

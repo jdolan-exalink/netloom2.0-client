@@ -44,6 +44,23 @@ Lo más nuevo, primero.
   helper viejo o firewall de Windows apagado) los pares con acceso parcial siguen por el hub.
 - Interfaz: cada equipo del mesh como Directo, Probando, Por servidor o Por relay; tipo de NAT
   de este equipo y si el firewall local está activo.
+- **Refresh tokens** (`POST /refresh`): la sesión guarda el `refresh_token` de login, `/refresh`
+  y `/enroll` (rota en cada uso). Con el token vencido la app renueva por `/refresh`; un 401 ahí
+  es «Tu sesión venció, volvé a iniciar sesión» y **nunca** se prueba con la contraseña guardada.
+
+### Corregido
+- El login silencioso de cada hora anulaba el vencimiento de sesión: ahora renueva con
+  `/refresh` (la contraseña solo con un servidor 2.0 sin `/refresh`).
+- nftables: el filtro del mesh cuelga de `prerouting` (prioridad -150, antes del DNAT) y no de
+  `input`, así filtra también lo reenviado y lo publicado con DNAT.
+- Relay: el nombre del hub se resuelve antes de levantar el túnel y el proxy se conecta a esas
+  IPs (son las que salen de los AllowedIPs); el proxy solo acepta y le contesta al puerto del
+  túnel. En Windows con túnel completo no se usa el relay (apagaría el kill switch de WireGuard).
+- Firewall del mesh: se verifica en cada vuelta que las reglas sigan; si faltan se reponen y,
+  si no se puede, se quitan los enlaces directos. Al desconectar se quitan después de bajar la
+  interfaz y, si falla, se reintenta en el próximo `down`.
+- Windows: PowerShell con `-EncodedCommand` (sin archivo `.ps1` en disco, en varias llamadas si
+  hay muchas reglas) y rutas de sistema por carpetas conocidas, no por variables de entorno.
 
 ### Compatibilidad
 - Un servidor que no manda estos campos funciona igual: la sesión no vence, no se mandan

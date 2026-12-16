@@ -26,6 +26,10 @@ impl WgQuickBackend {
         Self { tunnel_dir, hub_key: Mutex::new(None), firewall_dirty: std::sync::atomic::AtomicBool::new(cfg!(target_os = "linux")) }
     }
 
+    async fn table_exists(&self) -> bool {
+        Self::run("nft", &["list", "table", "inet", crate::firewall::NFT_TABLE]).await.is_ok_and(|o| o.status.success())
+    }
+
     /// `program` con `input` por stdin (para `nft -f -`).
     async fn run_with_input(program: &str, args: &[&str], input: &str) -> Result<std::process::Output> {
         use tokio::io::AsyncWriteExt;
@@ -143,9 +147,6 @@ impl TunnelBackend for WgQuickBackend {
     }
 
     async fn down(&self) -> Result<()> {
-        if self.firewall_dirty.swap(false, std::sync::atomic::Ordering::SeqCst) && on_path("nft") {
-            let _ = Self::run("nft", &crate::firewall::nft_teardown_args()).await;
-        }
         let path = self.conf_path();
         if path.exists() {
             let p = path.to_string_lossy().to_string();
@@ -153,6 +154,14 @@ impl TunnelBackend for WgQuickBackend {
             let _ = std::fs::remove_file(&path);
         }
         *self.hub_key.lock().unwrap() = None;
+        // Las reglas se quitan recién con la interfaz abajo (nunca una interfaz sin su filtro).
+        // Si la tabla no se pudo borrar y sigue ahí, queda marcada para el próximo `down`.
+        if self.firewall_dirty.swap(false, std::sync::atomic::Ordering::SeqCst) && on_path("nft") {
+            let deleted = Self::run("nft", &crate::firewall::nft_teardown_args()).await.is_ok_and(|o| o.status.success());
+            if !deleted && self.table_exists().await {
+                self.firewall_dirty.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
         Ok(())
     }
 
@@ -198,6 +207,13 @@ impl TunnelBackend for WgQuickBackend {
             return Err(Error::new(ErrorKind::Tunnel, format!("nft falló: {}", err.lines().next().unwrap_or(""))));
         }
         Ok(())
+    }
+
+    async fn inbound_present(&self) -> Result<bool> {
+        if !cfg!(target_os = "linux") || !on_path("nft") {
+            return Err(Error::new(ErrorKind::Unsupported, "Sin nftables."));
+        }
+        Ok(self.table_exists().await)
     }
 
     fn describe(&self) -> String {

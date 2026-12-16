@@ -26,6 +26,11 @@ pub struct Session {
     /// no vence o el servidor no lo informa. No es el vencimiento del token.
     #[serde(default)]
     pub session_expires_at: Option<DateTime<Utc>>,
+    /// Refresh token de `/login`, `/refresh` o `/enroll` (2.1). Con él se renueva el access token
+    /// en `POST /refresh` sin volver a mandar la contraseña. Es de un solo uso: cada `/refresh`
+    /// devuelve uno nuevo. Las sesiones guardadas por versiones anteriores no lo tienen.
+    #[serde(default)]
+    pub refresh_token: Option<Secret>,
 }
 
 impl Session {
@@ -188,6 +193,13 @@ pub trait ControlPlane: Send + Sync {
     async fn delta(&self, session: &Session, since_revision: i64) -> Result<Delta>;
     async fn report_status(&self, session: &Session, report: &StatusReport) -> Result<HeartbeatReply>;
     async fn disconnect(&self, session: &Session) -> Result<()>;
+
+    /// `POST /refresh`: access token nuevo (y refresh token nuevo) sin contraseña.
+    /// `SessionExpired` si el servidor lo rechaza (401): hay que volver a iniciar sesión.
+    /// `Unsupported` en un servidor 2.0 (404/405): ahí sí se vuelve a hacer login.
+    async fn refresh(&self, _refresh_token: &Secret) -> Result<Session> {
+        Err(Error::new(ErrorKind::Unsupported, "El servidor no tiene /refresh."))
+    }
 
     /// Versión del servidor y mínima de cliente. Sin autenticación.
     async fn client_settings(&self) -> Result<ClientSettings> {
@@ -386,7 +398,27 @@ fn session_from_login(v: &Value) -> Result<Session> {
         expires_at: Utc::now() + Duration::seconds(expires_in),
         peer_id,
         session_expires_at: v.get("session_expires_at").and_then(parse_time),
+        refresh_token: v.get("refresh_token").and_then(Value::as_str).filter(|t| !t.is_empty()).map(Secret::new),
     })
+}
+
+/// Respuesta de `POST /refresh` según el código y el cuerpo.
+///
+/// - 200: la sesión nueva (el refresh token viejo ya quedó revocado).
+/// - 401/403: el servidor no renueva (token vencido o revocado, usuario inactivo o sesión del
+///   equipo vencida): `SessionExpired`. **Nunca** se vuelve a entrar con la contraseña guardada.
+/// - 404/405: servidor 2.0 sin `/refresh`: `Unsupported` (ahí sí, login con contraseña).
+pub fn refresh_outcome(code: u16, body: &str) -> Result<Session> {
+    match code {
+        200 | 201 => {
+            let v: Value = serde_json::from_str(body)
+                .map_err(|e| Error::new(ErrorKind::Server, format!("Respuesta de /refresh inválida: {e}")))?;
+            session_from_login(&v)
+        }
+        401 | 403 => Err(Error::new(ErrorKind::SessionExpired, SESSION_EXPIRED_MESSAGE)),
+        404 | 405 => Err(Error::new(ErrorKind::Unsupported, "El servidor no tiene /refresh.")),
+        code => Err(Error::new(ErrorKind::Server, format!("/refresh: el servidor respondió {code}{}", server_detail(body)))),
+    }
 }
 
 #[async_trait]
@@ -434,6 +466,14 @@ impl ControlPlane for HttpControlPlane {
                 Err(Error::new(ErrorKind::Server, format!("Login: el servidor respondió {code}{detail}")))
             }
         }
+    }
+
+    async fn refresh(&self, refresh_token: &Secret) -> Result<Session> {
+        let body = json!({"refresh_token": refresh_token.expose()});
+        let resp = self.http.post(self.url("refresh")).json(&body).send().await.map_err(classify_transport)?;
+        let code = resp.status().as_u16();
+        let text = resp.text().await.unwrap_or_default();
+        refresh_outcome(code, &text)
     }
 
     async fn fetch_config(&self, s: &Session) -> Result<Value> {
@@ -645,6 +685,17 @@ mod tests {
         let old = r#"{"access_token":"t","expires_at":"2026-12-16T10:00:00Z","peer_id":"5"}"#;
         let s: Session = serde_json::from_str(old).unwrap();
         assert_eq!(s.session_expires_at, None);
+        assert!(s.refresh_token.is_none());
+    }
+
+    #[test]
+    fn login_keeps_the_refresh_token() {
+        let s = session_from_login(&json!({"access_token": "t", "refresh_token": "r1", "expires_in": 3600, "device_id": 5})).unwrap();
+        assert_eq!(s.refresh_token.as_ref().map(|t| t.expose()), Some("r1"));
+        // Guardada y vuelta a leer, igual.
+        let back: Session = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(back.refresh_token.as_ref().map(|t| t.expose()), Some("r1"));
+        assert!(session_from_login(&json!({"access_token": "t", "refresh_token": ""})).unwrap().refresh_token.is_none());
     }
 
     #[test]
@@ -715,9 +766,26 @@ mod tests {
     }
 
     #[test]
-    fn refresh_401_for_an_expired_device_session_is_not_a_bad_password() {
+    fn refresh_401_means_sign_in_again_never_the_password() {
+        // Los dos 401 que manda el servidor en /refresh: sesión del equipo vencida y token
+        // inválido/vencido/revocado. Ninguno es «contraseña incorrecta» (Auth), que haría que
+        // el controlador vuelva a entrar con la contraseña guardada.
+        for body in [r#"{"detail": "Device session expired: sign in again"}"#, r#"{"detail": "Invalid or expired refresh token"}"#, ""] {
+            let e = refresh_outcome(401, body).unwrap_err();
+            assert_eq!(e.kind, ErrorKind::SessionExpired, "{body}");
+            assert_eq!(e.message, SESSION_EXPIRED_MESSAGE);
+        }
+        assert_eq!(refresh_outcome(403, "").unwrap_err().kind, ErrorKind::SessionExpired);
+        // Servidor 2.0 sin /refresh: se puede volver al login con contraseña.
+        assert_eq!(refresh_outcome(404, "").unwrap_err().kind, ErrorKind::Unsupported);
+        assert_eq!(refresh_outcome(405, "").unwrap_err().kind, ErrorKind::Unsupported);
+        assert_eq!(refresh_outcome(502, "").unwrap_err().kind, ErrorKind::Server);
+        // 200: sesión nueva con el refresh token rotado; device_id puede venir null.
+        let s = refresh_outcome(200, r#"{"access_token": "a2", "refresh_token": "r2", "expires_in": 3600, "device_id": null}"#).unwrap();
+        assert_eq!((s.access_token.expose(), s.refresh_token.as_ref().map(|t| t.expose())), ("a2", Some("r2")));
+        assert_eq!(s.peer_id, None);
+        // Los 401 de las demás rutas siguen igual: el de sesión vencida se reconoce por el detalle.
         assert!(is_session_expired_detail(": Device session expired: sign in again"));
-        assert!(!is_session_expired_detail(": Invalid or expired refresh token"));
         assert!(!is_session_expired_detail(": Invalid credentials"));
     }
 
@@ -884,6 +952,7 @@ pub mod demo {
                 expires_at: Utc::now() + Duration::hours(1),
                 peer_id: Some("1".into()),
                 session_expires_at: None,
+                refresh_token: None,
             })
         }
         async fn fetch_config(&self, _s: &Session) -> Result<Value> {

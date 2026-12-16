@@ -55,6 +55,11 @@ pub trait TunnelBackend: Send + Sync {
     async fn apply_inbound(&self, _rules: &[InboundRule]) -> Result<()> {
         Err(Error::new(ErrorKind::Unsupported, "Este equipo no puede aplicar las reglas del mesh con un firewall local."))
     }
+    /// Las reglas aplicadas siguen en el firewall (nadie las borró por fuera). Barato: el
+    /// controlador lo pregunta cada minuto y, si faltan, las vuelve a aplicar.
+    async fn inbound_present(&self) -> Result<bool> {
+        Err(Error::new(ErrorKind::Unsupported, "Este equipo no tiene firewall local para el mesh."))
+    }
 }
 
 /// Una línea de peer de `wg show <iface> dump`.

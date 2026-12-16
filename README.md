@@ -48,6 +48,9 @@ latido, guarda qué versión usa cada equipo.
   (`nat_type`), con la dirección pública del puerto de WireGuard como candidato.
 - **Relay TLS (TCP 7773):** si la red bloquea UDP, el túnel con el hub va por el relay del
   servidor («Conectado por relay») y vuelve a UDP solo cuando se puede.
+- **Refresh tokens** (`POST /refresh`): el token vencido se renueva sin la contraseña. Si el
+  servidor no renueva (401), hay que volver a iniciar sesión; la contraseña guardada solo se usa
+  con un servidor 2.0 (sin `/refresh`).
 - **Firewall local del mesh:** aplica las reglas `inbound` (nftables en Linux, Firewall de
   Windows) y lo dice con `firewall: true`, así el servidor arma enlaces directos también entre
   equipos con acceso parcial.
@@ -56,12 +59,8 @@ latido, guarda qué versión usa cada equipo.
 
 El servidor 2.1 trae cosas que este cliente todavía no usa:
 
-- **Refresh tokens** (`POST /refresh`): cuando vence el token (1 h) el cliente vuelve a hacer
-  login con la contraseña guardada en vez de renovar la sesión. Ese login cuenta como un inicio
-  de sesión nuevo para el **vencimiento de sesión**, así que con la app abierta la sesión se
-  renueva sola cada hora: en la práctica el vencimiento solo corta cuando el administrador lo
-  fuerza («pedir un nuevo inicio de sesión»). Para que venza por tiempo hace falta pasar a
-  `/refresh` y no guardar la contraseña.
+- **Contraseña guardada:** con `/refresh` ya no se usa para renovar, pero sigue guardada para
+  conectar de nuevo después de desconectar (y para servidores 2.0). Dejar de guardarla es otro paso.
 - **Canal de eventos** (`GET /events`, WebSocket): la app no lo abre. Se entera de
   `session_revoked` / `session_expired` y de una lista de procesos nueva
   (`config_changed` con `posture_processes`) por el latido, cada 10 s, y por el sync de cada 60 s.
@@ -79,6 +78,21 @@ El servidor 2.1 trae cosas que este cliente todavía no usa:
     no tiene un campo propio para `srflx`. `GET /mesh` tampoco dice el NAT de los otros
     equipos, así que la app solo muestra el propio.
   - El relay y el STUN usan el host de la API: `/settings` no dice otro host.
+  - **Windows con túnel completo no usa el relay.** WireGuard para Windows prende su kill switch
+    solo si los AllowedIPs son `0.0.0.0/0`/`::/0`: sacar la IP del relay lo apagaría y no sacarla
+    mete el TLS adentro del túnel que transporta. Con UDP bloqueado, ahí la conexión falla con
+    «UDP bloqueado: el relay no está disponible con todo el tráfico por la VPN en Windows».
+  - **Linux/macOS con túnel completo y relay:** el tráfico hacia la IP del hub (la del relay)
+    sale por fuera del túnel mientras dura el relay. Es la conexión TLS al propio hub; cualquier
+    otro servicio en esa misma IP también sale por fuera.
+  - **Volver a UDP:** se decide con STUN al hub y después se confirma con un handshake real de
+    WireGuard (si no llega en 10 s, vuelve al relay). Una prueba UDP directa al puerto de
+    WireGuard del hub no sirve: WireGuard no contesta nada que no sea un handshake válido.
+  - **Windows, otros protocolos IP:** a un par con acceso parcial se le bloquean los puertos
+    TCP/UDP no permitidos y el ICMP. GRE, ESP, SCTP y demás no: el Firewall de Windows no tiene
+    «cualquier protocolo salvo TCP/UDP/ICMP» y un bloqueo `-Protocol Any` gana a los permisos
+    (taparía también los puertos permitidos). Quedan como los deje el firewall de Windows, que
+    por defecto no deja entrar nada sin una regla que lo permita. En Linux (nftables) se bloquea todo lo demás.
 - **Varias redes (overlays):** un nodo es una red; no maneja varias redes del mismo servidor a la vez.
 
 ## Cómo está armado
@@ -122,9 +136,10 @@ Android (prueba de concepto): ver [docs/ANDROID.md](docs/ANDROID.md).
 | Vencimiento de sesión: `session_expired` en config, delta y latido; `session_expires_at` en login y config | Baja el túnel, borra sesión y contraseña del nodo y vuelve al login con «Tu sesión venció, volvé a iniciar sesión». No entra solo. Aviso en el pie con menos de 24 h |
 | Postura: `local_networks` y `processes` (lista en `posture.processes` de la config y de cada latido) | Redes de las interfaces (sin túnel, loopback ni link-local; como red, máx. 32) y `{proceso: corre}` para exactamente lo pedido (máx. 64). Windows y Linux; macOS sin dato |
 | STUN en UDP `stun_port` y `+1` (`/settings`) | Al conectar, antes del túnel, desde el puerto de WireGuard; después cada 5 min y al cambiar de red, desde un puerto efímero. `nat_type` en `/mesh/candidates` |
-| Relay TLS en `relay_port` (7773), `NLRELAY1 <token> [<peer_id>]`, frames de 2 bytes de largo | Sin handshake por UDP en 10 s pasa al relay (misma huella fijada que la API). Cada 5 min (con backoff) prueba UDP con STUN y vuelve si anda |
+| Relay TLS en `relay_port` (7773), `NLRELAY1 <token> [<peer_id>]`, frames de 2 bytes de largo | Sin handshake por UDP en 10 s pasa al relay (misma huella fijada que la API; el nombre se resuelve antes del túnel). Cada 5 min (con backoff) prueba UDP con STUN y vuelve si anda. No en Windows con túnel completo |
 | `inbound` en `GET /mesh` y `firewall` en `/mesh/candidates` | Reglas en nftables (Linux, por `netloom-helper`) o en el Firewall de Windows; `firewall: true` solo si se aplicaron |
-| `/refresh`, `/enroll`, `/rotate-key`, `/events` (2.1) | Todavía no (ver [Qué falta](#qué-falta-frente-al-servidor-21)) |
+| `POST /refresh` (2.1): `refresh_token` en login, `/refresh` y `/enroll`, rota en cada uso | Token vencido → `/refresh`; 401 → «Tu sesión venció» (sin probar la contraseña); 404/405 (2.0) → login con la contraseña guardada |
+| `/enroll`, `/rotate-key`, `/events` (2.1) | Todavía no (ver [Qué falta](#qué-falta-frente-al-servidor-21)) |
 
 ### Cómo funciona el mesh en el cliente
 
@@ -155,17 +170,28 @@ servidor** o **Por relay**, y el tipo de NAT de este equipo.
   `blocked` (el puerto STUN puede estar filtrado y UDP andar igual).
 - **Relay.** Si después de 10 s no hay handshake por UDP y el servidor ofrece `relay_port` (y el
   nodo va por HTTPS), la app abre un proxy UDP en `127.0.0.1` y apunta ahí el peer del hub
-  (`wg-quick`/WireGuard vuelven a levantar el túnel con ese endpoint). El proxy abre TLS al
-  relay con la misma huella fijada que la API, manda `NLRELAY1 <token> [<peer_id>]` y pasa cada
-  datagrama como 2 bytes de largo + datos. Con túnel completo, la IP del relay sale de los
-  AllowedIPs para que la conexión TLS no entre al túnel. Cada 5 min (si la vuelta falla, 10, 20, 40 min, hasta 1 h)
+  (`wg-quick`/WireGuard vuelven a levantar el túnel con ese endpoint y un `ListenPort` fijo). El
+  socket del proxy queda conectado a `127.0.0.1:<ListenPort>`: otro proceso del equipo no puede
+  meter paquetes ni recibir la vuelta. El nombre del hub se resuelve **antes** de levantar el
+  túnel; el proxy se conecta a esas IPs (el nombre queda para SNI y la verificación) y abre TLS
+  con la misma huella fijada que la API, manda `NLRELAY1 <token> [<peer_id>]` y pasa cada
+  datagrama como 2 bytes de largo + datos. Con túnel completo, exactamente esas IPs salen de los
+  AllowedIPs para que la conexión TLS no entre al túnel (en Windows con túnel completo no hay
+  relay, ver arriba). Cada 5 min (si la vuelta falla, 10, 20, 40 min, hasta 1 h)
   pregunta por STUN si UDP volvió; si contesta, prueba UDP y, si no hay handshake en 10 s, vuelve
   al relay. Por el relay no hay mesh: se informa `nat_type: blocked`.
 - **Firewall local.** Al empezar el mesh la app prueba si puede aplicar reglas (Linux: tabla
   `inet netloom_mesh` de nftables, la carga `netloom-helper` con `nft -f -`; Windows: grupo «NetLoom
-  mesh» del Firewall de Windows, limitado a la interfaz `netloom0`). Si puede, informa
-  `firewall: true` y en cada vuelta aplica el `inbound` de cada par antes de armar los enlaces;
-  las reglas solo se reaplican si cambian y se borran al desconectar. Si no puede (sin nft,
+  mesh» del Firewall de Windows, limitado a la interfaz `netloom0`). La cadena de nftables cuelga
+  de `prerouting` con prioridad -150 (después de conntrack y antes del DNAT): filtra por el puerto
+  original también lo que se reenvía o se publica con DNAT, no solo lo que va al equipo. Si puede, informa
+  `firewall: true` y en cada vuelta aplica el `inbound` de cada par antes de armar los enlaces
+  (y quita los enlaces antes de achicar las reglas); las reglas solo se reaplican si cambian y
+  se borran al desconectar, **después** de bajar la interfaz. En cada vuelta se verifica que la
+  tabla (o la regla marca del grupo en Windows) siga ahí: si alguien la borró se repone y, si no
+  se puede, se quitan los enlaces directos y se deja de informar el firewall. En Windows los
+  scripts de PowerShell van con `-EncodedCommand` (sin archivos) y `powershell.exe`, WireGuard y
+  la carpeta del túnel salen de las carpetas conocidas del sistema, no de variables de entorno. Si no puede (sin nft,
   helper viejo, firewall de Windows apagado, macOS), informa `firewall: false` y los pares con
   acceso parcial siguen por el hub. Si aplicar falla en el medio, se quitan todos los enlaces
   directos y se deja de informar el firewall: un enlace directo nunca existe sin su filtro.
@@ -304,7 +330,7 @@ Linux y macOS:
 3. Instaladores: `.dmg` firmado; AppImage o Flatpak para Linux (no pueden instalar el servicio).
 4. Kill switch opcional en túnel completo (WFP en Windows, nftables en Linux, pf en macOS).
 
-Del lado del servidor 2.1: usar `/refresh`, claves de alta y rotación de claves (ver
+Del lado del servidor 2.1: claves de alta y rotación de claves (ver
 [Qué falta](#qué-falta-frente-al-servidor-21)).
 
 Un detalle del servidor para revisar: cada latido escribe una fila de auditoría

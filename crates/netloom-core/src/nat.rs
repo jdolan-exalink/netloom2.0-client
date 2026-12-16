@@ -17,9 +17,13 @@ use tokio::sync::watch;
 /// Lo que hace falta para abrir el relay del hub.
 #[derive(Debug, Clone)]
 pub struct RelayRequest {
-    /// Host de la API (el relay corre en el mismo servidor y usa su certificado).
+    /// Host de la API (el relay corre en el mismo servidor y usa su certificado): SNI y
+    /// verificación. No se resuelve al conectar.
     pub host: String,
-    pub port: u16,
+    /// Direcciones del relay, resueltas antes de levantar el túnel ([`NatTraversal::resolve`]).
+    pub addrs: Vec<SocketAddr>,
+    /// `ListenPort` del túnel: el único origen que acepta el proxy local.
+    pub wg_port: u16,
     pub tls: TlsMode,
     /// Solo si el servidor acepta el id en el saludo (`relay_peer`).
     pub peer_id: Option<i64>,
@@ -29,8 +33,11 @@ pub struct RelayRequest {
 pub struct RelayHandle {
     /// Adónde apuntar el peer del hub.
     pub local: SocketAddr,
-    /// IPs del relay: si caen dentro de los AllowedIPs (túnel completo), se excluyen, porque la
-    /// conexión TLS no puede ir por el mismo túnel que transporta.
+    /// `ListenPort` que tiene que usar el túnel (el proxy solo le habla a ese puerto).
+    pub wg_port: u16,
+    /// IPs del relay (exactamente las que usa el proxy): si caen dentro de los AllowedIPs
+    /// (túnel completo), se excluyen, porque la conexión TLS no puede ir por el mismo túnel
+    /// que transporta.
     pub remote_ips: Vec<IpAddr>,
     /// Lo que mantiene vivo el proxy (al soltarlo, se corta).
     pub guard: Box<dyn Send + Sync>,
@@ -38,6 +45,21 @@ pub struct RelayHandle {
 
 #[async_trait]
 pub trait NatTraversal: Send + Sync {
+    /// Resuelve el host del relay. Se llama antes de levantar el túnel: después, con el DNS
+    /// adentro del túnel o el túnel caído, puede no andar.
+    async fn resolve(&self, host: &str, port: u16) -> Result<Vec<SocketAddr>> {
+        if let Ok(ip) = host.parse::<IpAddr>() {
+            return Ok(vec![SocketAddr::new(ip, port)]);
+        }
+        let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
+            .await
+            .map_err(|e| Error::new(ErrorKind::Network, format!("No se pudo resolver {host}: {e}")))?
+            .collect();
+        if addrs.is_empty() {
+            return Err(Error::new(ErrorKind::Network, format!("{host} no tiene direcciones")));
+        }
+        Ok(addrs)
+    }
     /// STUN contra `host:port` (y `port + 1`). `local_port`: el puerto de WireGuard si está libre.
     async fn stun(&self, host: &str, port: u16, local_port: Option<u16>) -> StunReport;
     /// Levanta el proxy local del relay. `token`: el access token vigente.
@@ -64,14 +86,11 @@ impl NatTraversal for SystemNat {
 
     async fn start_relay(&self, req: RelayRequest, token: watch::Receiver<Secret>) -> Result<RelayHandle> {
         let config = crate::api::tls_config(&req.tls)?;
-        let remote_ips: Vec<IpAddr> = tokio::net::lookup_host((req.host.as_str(), req.port))
-            .await
-            .map_err(|e| Error::new(ErrorKind::Network, format!("No se pudo resolver {}: {e}", req.host)))?
-            .map(|a| a.ip())
-            .collect();
-        let dialer = TlsDialer { host: req.host.clone(), port: req.port, config: Arc::new(config) };
-        let proxy: RelayProxy = crate::relay::start(Arc::new(dialer), token, req.peer_id).await?;
-        Ok(RelayHandle { local: proxy.local_addr(), remote_ips, guard: Box::new(proxy) })
+        let mut remote_ips: Vec<IpAddr> = req.addrs.iter().map(|a| a.ip()).collect();
+        remote_ips.dedup();
+        let dialer = TlsDialer { addrs: req.addrs.clone(), server_name: req.host.clone(), config: Arc::new(config) };
+        let proxy: RelayProxy = crate::relay::start(Arc::new(dialer), token, req.peer_id, req.wg_port).await?;
+        Ok(RelayHandle { local: proxy.local_addr(), wg_port: req.wg_port, remote_ips, guard: Box::new(proxy) })
     }
 }
 

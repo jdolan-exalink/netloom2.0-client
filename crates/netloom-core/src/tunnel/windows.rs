@@ -32,28 +32,13 @@ impl WindowsBackend {
         Self { tunnel_dir, hub_key: Mutex::new(None), firewall_dirty: std::sync::atomic::AtomicBool::new(true) }
     }
 
-    /// Corre un script de PowerShell desde un archivo en la carpeta del túnel (solo
-    /// Administradores y SYSTEM). El archivo se borra siempre. Devuelve la salida.
-    async fn powershell(&self, script: &str) -> Result<String> {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        self.prepare_dir().await?;
-        let path = self.tunnel_dir.join(format!("mesh-fw-{}-{}.ps1", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
-        struct Guard(PathBuf);
-        impl Drop for Guard {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_file(&self.0);
-            }
-        }
-        tokio::fs::write(&path, script).await?;
-        let guard = Guard(path);
-        let file = guard.0.to_string_lossy().to_string();
-        let out = Self::run(
-            Path::new("powershell.exe"),
-            &["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", &file],
-        )
-        .await?;
-        drop(guard);
+    /// Corre un script de PowerShell con `-EncodedCommand`: no pasa por ningún archivo que otro
+    /// proceso pueda cambiar entre que se escribe y se ejecuta. `powershell.exe` sale de
+    /// System32 (carpeta conocida), no del PATH. Devuelve la salida.
+    async fn powershell(script: &str) -> Result<String> {
+        let exe = system_tool(r"WindowsPowerShell\v1.0\powershell.exe");
+        let encoded = crate::firewall::powershell_encoded(script);
+        let out = Self::run(&exe, &["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", &encoded]).await?;
         if !out.status.success() {
             return Err(tool_error("PowerShell (firewall)", &out));
         }
@@ -84,10 +69,10 @@ impl WindowsBackend {
                 candidates.push(dir.join("wireguard").join(name));
             }
         }
-        for var in ["ProgramFiles", "ProgramW6432"] {
-            if let Some(pf) = std::env::var_os(var) {
-                candidates.push(PathBuf::from(pf).join("WireGuard").join(name));
-            }
+        // Program Files del sistema (carpeta conocida), no de %ProgramFiles%: lo que se ejecuta
+        // como Administrador no puede salir de una variable que cambia quien lanza la app.
+        if let Some(pf) = crate::paths::known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_ProgramFiles) {
+            candidates.push(pf.join("WireGuard").join(name));
         }
         candidates.into_iter().find(|p| p.is_file())
     }
@@ -111,7 +96,7 @@ impl WindowsBackend {
     }
 
     async fn service_exists() -> bool {
-        match Self::run(Path::new("sc.exe"), &["query", &Self::service_name()]).await {
+        match Self::run(&system_tool("sc.exe"), &["query", &Self::service_name()]).await {
             Ok(out) => out.status.code() != Some(ERROR_SERVICE_DOES_NOT_EXIST),
             Err(_) => false,
         }
@@ -134,7 +119,7 @@ impl WindowsBackend {
         tokio::fs::create_dir_all(&self.tunnel_dir).await?;
         let dir = self.tunnel_dir.to_string_lossy().to_string();
         let out = Self::run(
-            Path::new("icacls.exe"),
+            &system_tool("icacls.exe"),
             &[&dir, "/inheritance:r", "/grant:r", "*S-1-5-32-544:(OI)(CI)F", "*S-1-5-18:(OI)(CI)F"],
         )
         .await?;
@@ -143,6 +128,13 @@ impl WindowsBackend {
         }
         Ok(())
     }
+}
+
+/// Programa de System32 (carpeta conocida del sistema, no `%SystemRoot%` ni el PATH).
+fn system_tool(rel: &str) -> PathBuf {
+    crate::paths::known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_System)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows\System32"))
+        .join(rel)
 }
 
 fn tool_error(what: &str, out: &std::process::Output) -> Error {
@@ -172,11 +164,6 @@ impl TunnelBackend for WindowsBackend {
     }
 
     async fn down(&self) -> Result<()> {
-        if self.firewall_dirty.swap(false, std::sync::atomic::Ordering::SeqCst) {
-            if let Err(e) = self.powershell(&crate::firewall::windows_teardown_script()).await {
-                tracing::warn!("[firewall] no se pudieron quitar las reglas del mesh: {e}");
-            }
-        }
         if Self::service_exists().await {
             if let Ok(wg) = Self::wireguard_exe() {
                 let _ = Self::run(&wg, &["/uninstalltunnelservice", INTERFACE]).await;
@@ -184,9 +171,9 @@ impl TunnelBackend for WindowsBackend {
             if !Self::wait_service_gone(Duration::from_secs(8)).await {
                 // Último recurso, directo contra el Service Control Manager.
                 let svc = Self::service_name();
-                let _ = Self::run(Path::new("sc.exe"), &["stop", &svc]).await;
+                let _ = Self::run(&system_tool("sc.exe"), &["stop", &svc]).await;
                 let _ = Self::wait_service_gone(Duration::from_secs(5)).await;
-                let _ = Self::run(Path::new("sc.exe"), &["delete", &svc]).await;
+                let _ = Self::run(&system_tool("sc.exe"), &["delete", &svc]).await;
                 if !Self::wait_service_gone(Duration::from_secs(5)).await {
                     return Err(Error::new(ErrorKind::Tunnel, "No se pudo detener el servicio del túnel."));
                 }
@@ -194,6 +181,14 @@ impl TunnelBackend for WindowsBackend {
         }
         let _ = tokio::fs::remove_file(self.conf_path()).await;
         *self.hub_key.lock().unwrap() = None;
+        // Las reglas se quitan recién con el túnel abajo (nunca un túnel sin su filtro). Si no se
+        // pudieron quitar, quedan marcadas para el próximo `down`.
+        if self.firewall_dirty.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            if let Err(e) = Self::powershell(&crate::firewall::windows_teardown_script()).await {
+                self.firewall_dirty.store(true, std::sync::atomic::Ordering::SeqCst);
+                tracing::warn!("[firewall] no se pudieron quitar las reglas del mesh: {e}");
+            }
+        }
         Ok(())
     }
 
@@ -234,12 +229,22 @@ impl TunnelBackend for WindowsBackend {
     /// la red del túnel, las reglas no sirven: se devuelve error y el equipo no dice que filtra.
     async fn apply_inbound(&self, rules: &[crate::firewall::InboundRule]) -> Result<()> {
         self.firewall_dirty.store(true, std::sync::atomic::Ordering::SeqCst);
-        let out = self.powershell(&crate::firewall::windows_script(INTERFACE, rules)).await?;
+        // Varios scripts si hay muchas reglas (límite de la línea de comandos); en orden.
+        let mut out = String::new();
+        for chunk in crate::firewall::windows_scripts(INTERFACE, rules) {
+            out = Self::powershell(&chunk).await?;
+        }
         if out.lines().any(|l| l.trim() == crate::firewall::WINDOWS_OK) {
             Ok(())
         } else {
             Err(Error::new(ErrorKind::Unsupported, "El Firewall de Windows está apagado para la red del túnel: las reglas del mesh no se aplican."))
         }
+    }
+
+    /// La regla marca del grupo sigue ahí (nadie borró las reglas por fuera).
+    async fn inbound_present(&self) -> Result<bool> {
+        let out = Self::powershell(&crate::firewall::windows_present_script()).await?;
+        Ok(out.lines().any(|l| l.trim() == crate::firewall::WINDOWS_OK))
     }
 
     fn describe(&self) -> String {

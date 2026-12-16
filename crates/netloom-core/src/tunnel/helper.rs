@@ -35,6 +35,8 @@ enum Request {
     /// Reglas `inbound` del mesh (nftables). Una app vieja no lo manda; un helper viejo lo
     /// rechaza como pedido inválido y la app sigue sin firewall local.
     Inbound { rules: Vec<WireInbound> },
+    /// ¿Siguen las reglas del mesh en nftables?
+    InboundPresent,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -43,6 +45,7 @@ enum Reply {
     Ok,
     Stats(Option<WireStats>),
     Handshakes(HashMap<String, u64>),
+    Present(bool),
     Error { kind: ErrorKind, message: String },
 }
 
@@ -204,6 +207,7 @@ impl Server {
                 Ok(r) => from_result(self.backend.apply_inbound(&r).await, |()| Reply::Ok),
                 Err(e) => Reply::Error { kind: e.kind, message: e.message },
             },
+            Request::InboundPresent => from_result(self.backend.inbound_present().await, Reply::Present),
         }
     }
 }
@@ -314,6 +318,13 @@ impl TunnelBackend for HelperBackend {
             _ => Err(unexpected()),
         }
     }
+
+    async fn inbound_present(&self) -> Result<bool> {
+        match self.call(&Request::InboundPresent).await? {
+            Reply::Present(p) => Ok(p),
+            _ => Err(unexpected()),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -387,9 +398,63 @@ mod tests {
         assert_eq!(mock.inbound().unwrap().len(), 1);
         let bad = Request::Inbound { rules: vec![WireInbound { tunnel_ip: "100.79.0.9 drop".into(), all: true, rules: vec![] }] };
         assert_eq!(kind(&s.request(1000, bad).await), Some(ErrorKind::InvalidConfig));
-        // Un pedido que un helper viejo no conoce se rechaza sin cortar la conexión.
-        let raw: std::result::Result<Request, _> = serde_json::from_str(r#"{"op": "inbound", "rules": [{"tunnel_ip": "x"}]}"#);
-        assert!(raw.is_err());
+        // Saber si siguen: lo pregunta el controlador cada minuto.
+        assert!(matches!(s.request(1000, Request::InboundPresent).await, Reply::Present(true)));
+        mock.clear_inbound_externally();
+        assert!(matches!(s.request(1000, Request::InboundPresent).await, Reply::Present(false)));
+    }
+
+    /// Un helper viejo (anterior a las reglas del mesh) no conoce `inbound`: contesta «pedido
+    /// inválido» y sigue atendiendo en la misma conexión. El cliente lo ve como un error (sin
+    /// firewall local) y no como un helper caído.
+    #[tokio::test]
+    async fn an_old_helper_refuses_inbound_and_keeps_the_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("old.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        // El helper viejo: solo sabe `stats`; lo demás es «pedido inválido». Cuenta conexiones.
+        let conns = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let c = conns.clone();
+        tokio::spawn(async move {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let (r, mut w) = stream.into_split();
+                    let mut lines = BufReader::new(r).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+                        let reply = if v["op"] == "stats" { r#"{"stats":null}"# } else { r#"{"error":{"kind":"invalid_config","message":"pedido inválido"}}"# };
+                        w.write_all(format!("{reply}\n").as_bytes()).await.unwrap();
+                    }
+                });
+            }
+        });
+        let client = HelperBackend::new(path.clone());
+        let e = client.apply_inbound(&[]).await.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::InvalidConfig);
+        assert!(client.inbound_present().await.is_err());
+        // El helper sigue vivo después del rechazo.
+        assert!(client.stats().await.unwrap().is_none());
+
+        // Y el servidor de verdad hace lo mismo con un pedido que no conoce: en una sola
+        // conexión, el pedido desconocido se rechaza y el siguiente se atiende.
+        let (srv, _) = server();
+        let srv = Arc::new(srv);
+        let (a, b) = UnixStream::pair().unwrap();
+        let handler = tokio::spawn({
+            let srv = srv.clone();
+            async move { srv.handle(b).await }
+        });
+        let (r, mut w) = a.into_split();
+        let mut lines = BufReader::new(r).lines();
+        w.write_all(b"{\"op\":\"teleport\"}\n{\"op\":\"stats\"}\n").await.unwrap();
+        let first = lines.next_line().await.unwrap().unwrap();
+        assert!(first.contains("invalid_config"), "{first}");
+        let second = lines.next_line().await.unwrap().unwrap();
+        assert!(!second.contains("error"), "{second}");
+        drop(w);
+        handler.await.unwrap().unwrap();
     }
 
     #[tokio::test]

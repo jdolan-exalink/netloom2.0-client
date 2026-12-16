@@ -295,8 +295,12 @@ impl Drop for RelayProxy {
 }
 
 /// Levanta el proxy local. `token`: el access token vigente (se lee en cada conexión).
-pub async fn start(dialer: Arc<dyn RelayDialer>, token: watch::Receiver<Secret>, peer_id: Option<i64>) -> std::io::Result<RelayProxy> {
+/// `wg_port`: el `ListenPort` del túnel. El socket queda *conectado* a `127.0.0.1:wg_port`: el
+/// sistema descarta lo que llegue de cualquier otro origen y las respuestas del hub solo van
+/// ahí, así otro proceso del equipo no puede meter paquetes ni llevarse la vuelta.
+pub async fn start(dialer: Arc<dyn RelayDialer>, token: watch::Receiver<Secret>, peer_id: Option<i64>, wg_port: u16) -> std::io::Result<RelayProxy> {
     let udp = UdpSocket::bind(("127.0.0.1", 0)).await?;
+    udp.connect(("127.0.0.1", wg_port)).await?;
     let local = udp.local_addr()?;
     let (tx, rx) = watch::channel(RelayLink::Idle);
     let task = tokio::spawn(run(udp, dialer, token, peer_id, tx));
@@ -307,15 +311,17 @@ async fn run(udp: UdpSocket, dialer: Arc<dyn RelayDialer>, token: watch::Receive
     let mut buf = vec![0u8; MAX_FRAME];
     loop {
         // La conexión se abre con un datagrama de WireGuard (como el agente de referencia).
-        let Ok((n, from)) = udp.recv_from(&mut buf).await else { return };
-        if !from.ip().is_loopback() {
-            continue; // solo WireGuard de este equipo
-        }
+        let n = match udp.recv(&mut buf).await {
+            Ok(n) => n,
+            // ICMP «puerto inalcanzable» de un envío anterior (WireGuard todavía no escucha).
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => continue,
+            Err(_) => return,
+        };
         let first = buf[..n].to_vec();
         match connect(dialer.as_ref(), &token, peer_id).await {
             Ok(stream) => {
                 state.send_replace(RelayLink::Connected);
-                let why = shuttle(&udp, stream, from, first, &mut buf).await;
+                let why = shuttle(&udp, stream, first, &mut buf).await;
                 state.send_replace(RelayLink::Failed(why));
             }
             Err(ConnectError::Refused) => {
@@ -362,7 +368,7 @@ async fn connect(dialer: &dyn RelayDialer, token: &watch::Receiver<Secret>, peer
 }
 
 /// Pasa datagramas entre WireGuard y el relay hasta que algo se corta. Devuelve el motivo.
-async fn shuttle(udp: &UdpSocket, stream: Box<dyn RelayStream>, mut wg: SocketAddr, first: Vec<u8>, buf: &mut [u8]) -> String {
+async fn shuttle(udp: &UdpSocket, stream: Box<dyn RelayStream>, first: Vec<u8>, buf: &mut [u8]) -> String {
     let (mut rd, mut wr) = tokio::io::split(stream);
     if let Some(f) = encode_frame(&first) {
         if let Err(e) = wr.write_all(&f).await {
@@ -373,15 +379,14 @@ async fn shuttle(udp: &UdpSocket, stream: Box<dyn RelayStream>, mut wg: SocketAd
     let mut rbuf = vec![0u8; 16 * 1024];
     loop {
         tokio::select! {
-            r = udp.recv_from(buf) => match r {
-                Ok((n, from)) if from.ip().is_loopback() => {
-                    wg = from;
+            r = udp.recv(buf) => match r {
+                Ok(n) => {
                     let Some(f) = encode_frame(&buf[..n]) else { continue };
                     if let Err(e) = wr.write_all(&f).await {
                         return e.to_string();
                     }
                 }
-                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {}
                 Err(e) => return e.to_string(),
             },
             r = rd.read(&mut rbuf) => match r {
@@ -389,7 +394,7 @@ async fn shuttle(udp: &UdpSocket, stream: Box<dyn RelayStream>, mut wg: SocketAd
                 Ok(n) => {
                     dec.push(&rbuf[..n]);
                     while let Some(frame) = dec.next_frame() {
-                        let _ = udp.send_to(&frame, wg).await;
+                        let _ = udp.send(&frame).await;
                     }
                 }
                 Err(e) => return e.to_string(),
@@ -399,21 +404,36 @@ async fn shuttle(udp: &UdpSocket, stream: Box<dyn RelayStream>, mut wg: SocketAd
 }
 
 /// Conexión TLS al relay del hub, con las mismas reglas que la API (huella fijada).
+///
+/// Se conecta a direcciones ya resueltas (antes de levantar el túnel): con el túnel caído o
+/// con el DNS adentro del túnel, resolver acá no anda. El nombre queda solo para SNI y para
+/// verificar el certificado. Esas mismas IPs son las que salen de los AllowedIPs.
 pub struct TlsDialer {
-    pub host: String,
-    pub port: u16,
+    pub addrs: Vec<SocketAddr>,
+    /// Nombre del servidor (SNI y verificación del certificado), nunca se resuelve.
+    pub server_name: String,
     pub config: Arc<rustls::ClientConfig>,
+}
+
+async fn connect_any(addrs: &[SocketAddr]) -> std::io::Result<tokio::net::TcpStream> {
+    let mut last = std::io::Error::new(std::io::ErrorKind::AddrNotAvailable, "el relay no tiene direcciones");
+    for a in addrs {
+        match tokio::time::timeout(Duration::from_secs(10), tokio::net::TcpStream::connect(*a)).await {
+            Ok(Ok(s)) => return Ok(s),
+            Ok(Err(e)) => last = e,
+            Err(_) => last = std::io::Error::new(std::io::ErrorKind::TimedOut, "sin respuesta del relay"),
+        }
+    }
+    Err(last)
 }
 
 #[async_trait::async_trait]
 impl RelayDialer for TlsDialer {
     async fn dial(&self) -> std::io::Result<Box<dyn RelayStream>> {
-        let tcp = tokio::time::timeout(Duration::from_secs(10), tokio::net::TcpStream::connect((self.host.as_str(), self.port)))
-            .await
-            .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "sin respuesta del relay"))??;
-        let _ = tcp.set_nodelay(true);
-        let name = rustls::pki_types::ServerName::try_from(self.host.clone())
+        let name = rustls::pki_types::ServerName::try_from(self.server_name.clone())
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?;
+        let tcp = connect_any(&self.addrs).await?;
+        let _ = tcp.set_nodelay(true);
         let tls = tokio::time::timeout(Duration::from_secs(10), tokio_rustls::TlsConnector::from(self.config.clone()).connect(name, tcp))
             .await
             .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "TLS del relay sin respuesta"))??;
@@ -604,15 +624,61 @@ mod tests {
         (addr, rx)
     }
 
+    fn wg_port(s: &UdpSocket) -> u16 {
+        s.local_addr().unwrap().port()
+    }
+
+    #[tokio::test]
+    async fn only_the_tunnel_port_can_use_the_proxy() {
+        let (addr, mut hellos) = fake_relay("NLRELAY1 t\n").await;
+        let (_tx, token) = watch::channel(Secret::new("t"));
+        let wg = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let proxy = start(Arc::new(TcpDialer(addr)), token, None, wg_port(&wg)).await.unwrap();
+        // Otro proceso del equipo: no abre el relay ni recibe nada.
+        let intruder = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        intruder.send_to(b"meto", proxy.local_addr()).await.unwrap();
+        assert!(tokio::time::timeout(Duration::from_millis(300), hellos.recv()).await.is_err(), "no abre el relay");
+        assert_eq!(proxy.link(), RelayLink::Idle);
+        // WireGuard sí; la vuelta llega solo a WireGuard.
+        wg.send_to(b"hola", proxy.local_addr()).await.unwrap();
+        assert_eq!(hellos.recv().await.unwrap(), "NLRELAY1 t\n");
+        let mut buf = [0u8; 16];
+        let (n, _) = tokio::time::timeout(Duration::from_secs(5), wg.recv_from(&mut buf)).await.unwrap().unwrap();
+        assert_eq!(&buf[..n], b"aloh");
+        // Con el relay abierto, lo del intruso tampoco pasa ni recibe respuestas.
+        intruder.send_to(b"xy", proxy.local_addr()).await.unwrap();
+        wg.send_to(b"ab", proxy.local_addr()).await.unwrap();
+        let (n, _) = tokio::time::timeout(Duration::from_secs(5), wg.recv_from(&mut buf)).await.unwrap().unwrap();
+        assert_eq!(&buf[..n], b"ba", "lo del intruso no llegó al relay");
+        assert!(tokio::time::timeout(Duration::from_millis(300), intruder.recv_from(&mut buf)).await.is_err());
+    }
+
+    /// El dialer se conecta a la IP ya resuelta: un nombre que no existe (`.invalid` nunca
+    /// resuelve) va solo como SNI. El relay falso recibe la conexión TCP.
+    #[tokio::test]
+    async fn tls_dialer_never_resolves_the_name() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let accepted = tokio::spawn(async move { l.accept().await.is_ok() });
+        let config = crate::api::tls_config(&crate::profile::TlsMode::Insecure).unwrap();
+        let d = TlsDialer { addrs: vec![addr], server_name: "relay.netloom.invalid".into(), config: Arc::new(config) };
+        // El TLS no termina (el otro lado no habla TLS); lo que importa es adónde se conectó.
+        let _ = tokio::time::timeout(Duration::from_secs(2), d.dial()).await;
+        assert!(accepted.await.unwrap());
+        // Sin direcciones no hay a quién llamar (y no se intenta resolver nada).
+        let none = TlsDialer { addrs: vec![], server_name: "relay.netloom.invalid".into(), config: d.config.clone() };
+        assert!(none.dial().await.is_err());
+    }
+
     #[tokio::test]
     async fn proxy_carries_datagrams_over_the_relay() {
         let (addr, mut hellos) = fake_relay("NLRELAY1 tok 7\n").await;
         let (_tx, token) = watch::channel(Secret::new("tok"));
-        let proxy = start(Arc::new(TcpDialer(addr)), token, Some(7)).await.unwrap();
-        assert!(proxy.local_addr().ip().is_loopback());
-        assert_eq!(proxy.link(), RelayLink::Idle);
         // "WireGuard": un socket local que le habla al proxy.
         let wg = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let proxy = start(Arc::new(TcpDialer(addr)), token, Some(7), wg_port(&wg)).await.unwrap();
+        assert!(proxy.local_addr().ip().is_loopback());
+        assert_eq!(proxy.link(), RelayLink::Idle);
         wg.send_to(b"handshake", proxy.local_addr()).await.unwrap();
         assert_eq!(hellos.recv().await.unwrap(), "NLRELAY1 tok 7\n");
         let mut buf = [0u8; 64];
@@ -635,8 +701,8 @@ mod tests {
     async fn refused_hello_is_reported_and_retried_with_the_new_token() {
         let (addr, mut hellos) = fake_relay("NLRELAY1 nuevo\n").await;
         let (tx, token) = watch::channel(Secret::new("viejo"));
-        let proxy = start(Arc::new(TcpDialer(addr)), token, None).await.unwrap();
         let wg = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let proxy = start(Arc::new(TcpDialer(addr)), token, None, wg_port(&wg)).await.unwrap();
         wg.send_to(b"x", proxy.local_addr()).await.unwrap();
         assert_eq!(hellos.recv().await.unwrap(), "NLRELAY1 viejo\n");
         let mut st = proxy.state.clone();
@@ -654,7 +720,7 @@ mod tests {
     async fn dropping_the_proxy_frees_the_port() {
         let (addr, _h) = fake_relay("NLRELAY1 t\n").await;
         let (_tx, token) = watch::channel(Secret::new("t"));
-        let proxy = start(Arc::new(TcpDialer(addr)), token, None).await.unwrap();
+        let proxy = start(Arc::new(TcpDialer(addr)), token, None, 9).await.unwrap();
         let local = proxy.local_addr();
         drop(proxy);
         tokio::task::yield_now().await;

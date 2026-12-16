@@ -39,7 +39,8 @@ keyring = { version = "3", features = ["apple-native", "windows-native", "linux-
 
 # Postura en Windows: lista de procesos (Toolhelp32) y la ruta de cada uno.
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Threading"] }
+# Carpetas conocidas (ProgramData, Program Files, System32) sin pasar por variables de entorno.
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Threading", "Win32_UI_Shell", "Win32_System_Com"] }
 
 [dev-dependencies]
 tempfile = "3"

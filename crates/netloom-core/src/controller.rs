@@ -276,6 +276,8 @@ struct Active {
     firewall: Option<bool>,
     /// Reglas `inbound` aplicadas (se reaplican solo si cambian).
     inbound_applied: Option<Vec<InboundRule>>,
+    /// Cuándo se aplicaron por última vez (para reaplicarlas si el backend no puede decir si siguen).
+    inbound_at: Option<Instant>,
 }
 
 /// Lo último que dio STUN.
@@ -289,12 +291,15 @@ struct NatState {
     ips: Vec<IpAddr>,
 }
 
-/// Config del túnel con el hub detrás del relay: el endpoint es el proxy local y las IPs del
-/// relay salen de los AllowedIPs (si no, con túnel completo, la conexión TLS entraría al mismo
-/// túnel que transporta).
-pub fn relay_config(base: &TunnelConfig, local: std::net::SocketAddr, remote_ips: &[IpAddr]) -> TunnelConfig {
+/// Config del túnel con el hub detrás del relay: el endpoint es el proxy local, el
+/// `ListenPort` el único que acepta el proxy, y las IPs del relay (exactamente las que usa el
+/// proxy) salen de los AllowedIPs: si no, con túnel completo, la conexión TLS entraría al mismo
+/// túnel que transporta. Con túnel completo en Linux/macOS, entonces, el tráfico hacia la IP
+/// del hub sale por fuera del túnel mientras se usa el relay (es TLS hacia el propio hub).
+pub fn relay_config(base: &TunnelConfig, local: std::net::SocketAddr, wg_port: u16, remote_ips: &[IpAddr]) -> TunnelConfig {
     let mut c = base.clone();
     c.endpoint = crate::wgconf::Endpoint { host: local.ip().to_string(), port: local.port() };
+    c.listen_port = Some(wg_port);
     for ip in remote_ips {
         let rest = crate::routing::subtract(&c.allowed_ips, &ipnet::IpNet::from(*ip));
         if !rest.is_empty() {
@@ -302,6 +307,25 @@ pub fn relay_config(base: &TunnelConfig, local: std::net::SocketAddr, remote_ips
         }
     }
     c
+}
+
+/// Por qué no se usa el relay en este equipo (`None`: se puede).
+///
+/// En Windows con todo el tráfico por la VPN, WireGuard prende su *kill switch* solo si los
+/// AllowedIPs son exactamente `0.0.0.0/0` o `::/0`. Sacar la IP del relay lo apaga (el tráfico
+/// podría salir por fuera si el túnel cae) y no sacarla deja la conexión TLS adentro del túnel
+/// que transporta (no anda). Ninguna de las dos es aceptable: ahí no hay relay.
+pub fn relay_unavailable(windows: bool, cfg: &TunnelConfig) -> Option<&'static str> {
+    let full = cfg.allowed_ips.iter().any(|n| n.prefix_len() == 0);
+    (windows && full).then_some(RELAY_WINDOWS_FULL_TUNNEL)
+}
+
+pub const RELAY_WINDOWS_FULL_TUNNEL: &str = "UDP bloqueado: el relay no está disponible con todo el tráfico por la VPN en Windows.";
+
+/// Un puerto UDP libre para el `ListenPort` del túnel cuando va por el relay y el perfil no
+/// fija uno (el proxy necesita saber de qué puerto le habla WireGuard).
+fn free_udp_port() -> Option<u16> {
+    std::net::UdpSocket::bind(("0.0.0.0", 0)).ok()?.local_addr().ok().map(|a| a.port())
 }
 
 /// El túnel tiene handshake por UDP: aunque STUN no contestó (su puerto puede estar filtrado),
@@ -500,15 +524,45 @@ impl Actor {
             };
         }
 
+        // Relay: el nombre se resuelve ahora, antes de levantar el túnel (después el DNS puede
+        // ir por adentro del túnel o el túnel estar caído). Se conecta a esas IPs y son esas las
+        // que salen de los AllowedIPs.
+        let current = self.session.as_ref().map(|(_, s)| s.clone()).unwrap_or_else(|| session.clone());
+        let mut relay_req = Self::relay_request(&profile, &settings, &current);
+        let mut relay_note: Option<&'static str> = None;
+        if relay_req.is_some() {
+            if let Some(why) = relay_unavailable(cfg!(windows), &cfg) {
+                relay_note = Some(why);
+                relay_req = None;
+            }
+        }
+        if let Some(req) = relay_req.as_mut() {
+            let traversal = self.deps.nat.clone();
+            match self.guarded(traversal.resolve(&req.host, settings.relay_port.unwrap_or_default())).await.map_err(FlowError::Interrupted)? {
+                Ok(addrs) => req.addrs = addrs,
+                Err(e) => {
+                    warn!("[relay] {e}: sin relay en esta conexión");
+                    relay_req = None;
+                }
+            }
+        }
+        if let Some(req) = relay_req.as_mut() {
+            match cfg.listen_port.or_else(free_udp_port) {
+                Some(p) => req.wg_port = p,
+                None => relay_req = None,
+            }
+        }
+
         self.set(step(ConnectStep::StartingTunnel));
         let backend = self.deps.backend.clone();
         self.guarded(backend.up(&cfg)).await.map_err(FlowError::Interrupted)??;
 
         self.set(step(ConnectStep::WaitingHandshake));
-        let current = self.session.as_ref().map(|(_, s)| s.clone()).unwrap_or_else(|| session.clone());
         let (token, token_rx) = watch::channel(current.access_token.clone());
-        let mut relay_ok = Self::relay_request(&profile, &settings, &current).is_some();
+        let mut relay_ok = relay_req.is_some();
         let mut path = HubPath::new(self.now_secs(), self.path_timing());
+        let path_started = self.now_secs();
+        let mut relay_note_shown: Option<&'static str> = None;
         let mut relay: Option<RelayHandle> = None;
         let mut deadline = Instant::now() + self.deps.timing.handshake_timeout;
         let stats = loop {
@@ -517,13 +571,20 @@ impl Actor {
                 break s;
             }
             // Sin handshake por UDP: la red puede estar bloqueándolo. Se prueba el relay TLS.
+            // Sin handshake cuando correspondería el relay, pero acá no se puede usar: se avisa.
+            if self.now_secs() >= path_started + self.deps.timing.relay_after.as_secs() {
+                if let Some(why) = relay_note.take() {
+                    warn!("[relay] {why}");
+                    relay_note_shown = Some(why);
+                }
+            }
             if relay_ok && relay.is_none() && path.step(self.now_secs(), false, None, true) == Some(PathAction::UseRelay) {
-                let req = Self::relay_request(&profile, &settings, &current).expect("relay_ok");
-                info!("[relay] sin handshake por UDP en {} s: se prueba el relay TLS ({}:{})", self.deps.timing.relay_after.as_secs(), req.host, req.port);
+                let req = relay_req.clone().expect("relay_ok");
+                info!("[relay] sin handshake por UDP en {} s: se prueba el relay TLS ({} en {:?})", self.deps.timing.relay_after.as_secs(), req.host, req.addrs);
                 let traversal = self.deps.nat.clone();
                 match self.guarded(traversal.start_relay(req, token_rx.clone())).await.map_err(FlowError::Interrupted)? {
                     Ok(h) => {
-                        let rcfg = relay_config(&cfg, h.local, &h.remote_ips);
+                        let rcfg = relay_config(&cfg, h.local, h.wg_port, &h.remote_ips);
                         self.guarded(backend.up(&rcfg)).await.map_err(FlowError::Interrupted)??;
                         relay = Some(h);
                         deadline = Instant::now() + self.deps.timing.handshake_timeout;
@@ -538,7 +599,9 @@ impl Actor {
                 let msg = if relay.is_some() {
                     "El servidor no respondió ni por UDP ni por el relay TLS. Verificá que la clave pública del equipo esté dada de alta."
                 } else {
-                    "El túnel se levantó pero el servidor no respondió. Verificá que la clave pública del equipo esté dada de alta y que el puerto UDP esté abierto."
+                    relay_note_shown.or(relay_note).unwrap_or(
+                        "El túnel se levantó pero el servidor no respondió. Verificá que la clave pública del equipo esté dada de alta y que el puerto UDP esté abierto.",
+                    )
                 };
                 return Err(FlowError::Failed(Error::new(ErrorKind::NoHandshake, msg), pk));
             }
@@ -580,6 +643,7 @@ impl Actor {
             nat,
             firewall: None,
             inbound_applied: None,
+            inbound_at: None,
         });
         // Primer latido (confirma la revisión aplicada) y primera vuelta del mesh, ya.
         self.on_heartbeat().await;
@@ -594,16 +658,44 @@ impl Actor {
         force_login: bool,
     ) -> std::result::Result<Session, FlowError> {
         let now = chrono::Utc::now();
-        if !force_login {
-            // La fuente de verdad es el almacén seguro: si la UI cambió usuario o
-            // contraseña, borró la sesión ahí y no hay que reutilizar la de memoria.
-            if let Ok(Some(raw)) = self.deps.secrets.get(profile.id, SecretKind::Session) {
-                if let Ok(s) = serde_json::from_str::<Session>(raw.expose()) {
-                    if s.is_fresh(now) {
-                        self.session = Some((profile.id, s.clone()));
-                        return Ok(s);
+        // La fuente de verdad es el almacén seguro: si la UI cambió usuario o
+        // contraseña, borró la sesión ahí y no hay que reutilizar la de memoria.
+        let stored = self.stored_session(profile.id);
+        if let Some(s) = stored.as_ref().filter(|s| !force_login && s.is_fresh(now)) {
+            self.session = Some((profile.id, s.clone()));
+            return Ok(s.clone());
+        }
+        // Token vencido o rechazado: con refresh token se renueva en /refresh, sin contraseña.
+        // Si el servidor no renueva (401), la sesión terminó: hay que volver a iniciar sesión.
+        if let Some(old) = stored.filter(|s| s.refresh_token.is_some()) {
+            let rt = old.refresh_token.clone().expect("filtrado");
+            match self.guarded(api.refresh(&rt)).await.map_err(FlowError::Interrupted)? {
+                Ok(mut s) => {
+                    info!("[auth] token renovado con /refresh");
+                    if s.peer_id.is_none() {
+                        s.peer_id = old.peer_id.clone();
                     }
+                    if s.session_expires_at.is_none() {
+                        s.session_expires_at = old.session_expires_at;
+                    }
+                    if s.refresh_token.is_none() {
+                        s.refresh_token = old.refresh_token.clone();
+                    }
+                    if let Ok(json) = serde_json::to_string(&s) {
+                        let _ = self.deps.secrets.set(profile.id, SecretKind::Session, &Secret::new(json));
+                    }
+                    self.session = Some((profile.id, s.clone()));
+                    return Ok(s);
                 }
+                Err(e) if e.kind == ErrorKind::Unsupported => {
+                    info!("[auth] el servidor no tiene /refresh (2.0): login con contraseña");
+                }
+                Err(e) if e.kind == ErrorKind::SessionExpired => {
+                    self.forget_credentials(profile.id);
+                    return Err(e.into());
+                }
+                // Red o servidor caído: se reintenta después, nunca con la contraseña.
+                Err(e) => return Err(e.into()),
             }
         }
         let password = self
@@ -814,8 +906,7 @@ impl Actor {
             }
             Err(e) => {
                 if e.kind == ErrorKind::Auth {
-                    self.session = None;
-                    let _ = self.deps.secrets.delete(profile.id, SecretKind::Session);
+                    self.drop_access_token(profile.id);
                 }
                 warn!("[sync] delta: {e}");
                 return;
@@ -868,7 +959,7 @@ impl Actor {
         info!("[sync] aplicando nueva configuración");
         // Con el relay en uso, la config nueva también va por el relay.
         let applied = match self.active.as_ref().filter(|a| a.path.via_relay()).and_then(|a| a.relay.as_ref()) {
-            Some(h) => relay_config(&cfg, h.local, &h.remote_ips),
+            Some(h) => relay_config(&cfg, h.local, h.wg_port, &h.remote_ips),
             None => cfg.clone(),
         };
         if let Err(e) = self.deps.backend.up(&applied).await {
@@ -905,7 +996,7 @@ impl Actor {
         let profile = active.profile.clone();
         let stats = active.info.stats;
         let revision = active.info.revision;
-        // Renueva el token si venció (NetLoom 2.0 no tiene refresh para clientes: es un login).
+        // Renueva el token si venció: /refresh (2.1) o, en un servidor 2.0, login.
         let session = match self.session_for(&profile, &api, false).await {
             Ok(s) => s,
             Err(FlowError::Failed(e, _)) if e.kind == ErrorKind::SessionExpired => {
@@ -936,9 +1027,8 @@ impl Actor {
             }
             Err(e) => {
                 if e.kind == ErrorKind::Auth {
-                    // Token vencido: el próximo sync hace login de nuevo.
-                    self.session = None;
-                    let _ = self.deps.secrets.delete(profile.id, SecretKind::Session);
+                    // Token rechazado: el próximo pedido lo renueva (con /refresh si hay).
+                    self.drop_access_token(profile.id);
                 }
                 warn!("[api] latido: {e}");
                 return;
@@ -979,12 +1069,12 @@ impl Actor {
 
     /// Relay del hub, si el servidor lo ofrece y el nodo va por HTTPS (el relay es TLS).
     fn relay_request(profile: &Profile, settings: &ClientSettings, session: &Session) -> Option<RelayRequest> {
-        let port = settings.relay_port?;
+        settings.relay_port?;
         if profile.is_plain_http() {
             return None;
         }
         let peer_id = if settings.relay_peer { session.peer_id.as_deref().and_then(|p| p.parse().ok()) } else { None };
-        Some(RelayRequest { host: api_host(&profile.base_url)?, port, tls: profile.tls.clone(), peer_id })
+        Some(RelayRequest { host: api_host(&profile.base_url)?, addrs: Vec::new(), wg_port: 0, tls: profile.tls.clone(), peer_id })
     }
 
     /// Con el relay en uso: cada tanto se prueba si UDP volvió. Devuelve `false` si el túnel
@@ -1025,7 +1115,7 @@ impl Actor {
             Some(PathAction::UseRelay) => match a.relay.as_ref() {
                 Some(h) => {
                     info!("[relay] UDP no anda: vuelve al relay");
-                    relay_config(&a.base_cfg, h.local, &h.remote_ips)
+                    relay_config(&a.base_cfg, h.local, h.wg_port, &h.remote_ips)
                 }
                 None => return true,
             },
@@ -1113,6 +1203,29 @@ impl Actor {
         Some(p)
     }
 
+    /// El access token no sirve más: se marca vencido pero se guarda el refresh token, así la
+    /// renovación sigue yendo por `/refresh` y no por la contraseña.
+    fn drop_access_token(&mut self, profile_id: Uuid) {
+        self.session = None;
+        let stored = self.stored_session(profile_id);
+        match stored {
+            Some(mut s) if s.refresh_token.is_some() => {
+                s.expires_at = chrono::DateTime::<chrono::Utc>::UNIX_EPOCH;
+                if let Ok(json) = serde_json::to_string(&s) {
+                    let _ = self.deps.secrets.set(profile_id, SecretKind::Session, &Secret::new(json));
+                }
+            }
+            _ => {
+                let _ = self.deps.secrets.delete(profile_id, SecretKind::Session);
+            }
+        }
+    }
+
+    fn stored_session(&self, profile_id: Uuid) -> Option<Session> {
+        let raw = self.deps.secrets.get(profile_id, SecretKind::Session).ok()??;
+        serde_json::from_str::<Session>(raw.expose()).ok()
+    }
+
     /// Borra la sesión y la contraseña guardadas del nodo: después de un vencimiento, entrar
     /// de nuevo es algo que hace la persona, no la app.
     fn forget_credentials(&mut self, profile_id: Uuid) {
@@ -1149,8 +1262,11 @@ impl Actor {
             if let Some(a) = self.active.as_mut() {
                 a.firewall = Some(r.is_ok());
                 a.inbound_applied = r.is_ok().then(Vec::new);
+                a.inbound_at = Some(Instant::now());
                 a.info.mesh.firewall = r.is_ok();
             }
+        } else {
+            self.check_inbound().await;
         }
         let Some(a) = self.active.as_ref() else { return };
         let port = a.info.mesh.listen_port.unwrap_or(profile.mesh_listen_port);
@@ -1266,6 +1382,43 @@ impl Actor {
         }
     }
 
+    /// Las reglas aplicadas siguen en el firewall: alguien pudo borrar la tabla por fuera
+    /// (`nft flush ruleset`, un reinicio del firewall, otra herramienta). Se pregunta en cada
+    /// ronda (barato); si el backend no sabe contestar, se reaplican cada `nat_every`. Si faltan,
+    /// se reaplican; si no se puede, se dejan de prometer y se quitan los enlaces directos.
+    async fn check_inbound(&mut self) {
+        let Some(a) = self.active.as_ref() else { return };
+        if a.firewall != Some(true) {
+            return;
+        }
+        let Some(rules) = a.inbound_applied.clone() else { return };
+        let due = a.inbound_at.map_or(true, |t| t.elapsed() >= self.deps.timing.nat_every);
+        let missing = match self.deps.backend.inbound_present().await {
+            Ok(true) => return,
+            Ok(false) => {
+                warn!("[firewall] las reglas del mesh ya no están en el firewall: se vuelven a aplicar");
+                true
+            }
+            Err(_) if due => false,
+            Err(_) => return,
+        };
+        let r = self.deps.backend.apply_inbound(&rules).await;
+        let Some(a) = self.active.as_mut() else { return };
+        match r {
+            Ok(()) => a.inbound_at = Some(Instant::now()),
+            Err(e) => {
+                warn!("[firewall] no se pudieron {} las reglas del mesh: {e}; los enlaces directos se quitan", if missing { "reponer" } else { "reaplicar" });
+                a.firewall = Some(false);
+                a.inbound_applied = None;
+                a.info.mesh.firewall = false;
+                for act in a.mesh.clear() {
+                    let _ = self.deps.backend.apply_mesh(&act).await;
+                }
+                a.info.mesh.links = a.mesh.view();
+            }
+        }
+    }
+
     /// Aplica las reglas `inbound` de los pares si cambiaron. `false` si falló: entonces el
     /// equipo deja de decir que filtra y se quitan los enlaces (el próximo latido los rearma
     /// solo con pares de acceso total).
@@ -1282,6 +1435,7 @@ impl Actor {
             Ok(()) => {
                 if let Some(a) = self.active.as_mut() {
                     a.inbound_applied = Some(rules);
+                    a.inbound_at = Some(Instant::now());
                 }
                 true
             }
@@ -1336,5 +1490,70 @@ mod rate_tests {
         assert_eq!(rates(Duration::from_secs(2), 1_000, 100, &s), (1_000, 200));
         // El túnel se recreó y los contadores volvieron a cero: no hay velocidad negativa.
         assert_eq!(rates(Duration::from_secs(1), 10_000, 10_000, &s), (0, 0));
+    }
+}
+
+#[cfg(test)]
+mod relay_tests {
+    use super::*;
+
+    fn cfg(allowed: &[&str]) -> TunnelConfig {
+        let mut t = crate::wgconf::ServerConfig::from_json(&serde_json::json!({
+            "peer": {"private_key": "YAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmk=", "address": "100.79.0.6/32"},
+            "server": {"public_key": "xTIBA5rboUvnH4htodjb6e697QjLERt1NAB4mZqp8Dg=", "endpoint": "vpn.example.com:51820"},
+        }))
+        .unwrap()
+        .tunnel;
+        t.allowed_ips = allowed.iter().map(|n| n.parse().unwrap()).collect();
+        t
+    }
+
+    fn nets(c: &TunnelConfig) -> Vec<String> {
+        c.allowed_ips.iter().map(ToString::to_string).collect()
+    }
+
+    #[test]
+    fn relay_config_points_at_the_proxy_from_the_tunnel_port() {
+        let local: std::net::SocketAddr = "127.0.0.1:40000".parse().unwrap();
+        // Split tunnel: la IP del hub no está en los AllowedIPs; no cambia nada más.
+        let split = cfg(&["100.79.0.0/16", "10.10.10.0/24"]);
+        let r = relay_config(&split, local, 51999, &["203.0.113.1".parse().unwrap()]);
+        assert_eq!((r.endpoint.host.as_str(), r.endpoint.port), ("127.0.0.1", 40000));
+        assert_eq!(r.listen_port, Some(51999));
+        assert_eq!(nets(&r), nets(&split));
+        // Una IP del relay adentro de una red ruteada: sale exactamente esa /32.
+        let r = relay_config(&cfg(&["203.0.113.0/30"]), local, 51999, &["203.0.113.1".parse().unwrap()]);
+        assert_eq!(nets(&r), ["203.0.113.0/32", "203.0.113.2/31"]);
+    }
+
+    #[test]
+    fn full_tunnel_excludes_exactly_the_relay_ips() {
+        let local: std::net::SocketAddr = "127.0.0.1:40000".parse().unwrap();
+        let full = cfg(&["0.0.0.0/0", "::/0"]);
+        let ips: Vec<IpAddr> = vec!["203.0.113.1".parse().unwrap(), "2001:db8::1".parse().unwrap()];
+        let r = relay_config(&full, local, 51999, &ips);
+        // Todo lo demás sigue por el túnel: solo esas dos direcciones quedan afuera.
+        for ip in &ips {
+            assert!(!r.allowed_ips.iter().any(|n| n.contains(ip)), "{ip} sigue adentro");
+        }
+        for inside in ["203.0.113.0", "203.0.113.2", "8.8.8.8", "0.0.0.0", "255.255.255.255", "2001:db8::2", "::"] {
+            let ip: IpAddr = inside.parse().unwrap();
+            assert!(r.allowed_ips.iter().any(|n| n.contains(&ip)), "{inside} quedó afuera");
+        }
+        // 32 redes para cubrir IPv4 menos una dirección y 128 para IPv6.
+        assert_eq!(r.allowed_ips.len(), 32 + 128);
+    }
+
+    #[test]
+    fn no_relay_on_windows_with_the_full_tunnel() {
+        let full = cfg(&["0.0.0.0/0"]);
+        let full6 = cfg(&["100.79.0.0/16", "::/0"]);
+        let split = cfg(&["100.79.0.0/16"]);
+        assert_eq!(relay_unavailable(true, &full), Some(RELAY_WINDOWS_FULL_TUNNEL));
+        assert_eq!(relay_unavailable(true, &full6), Some(RELAY_WINDOWS_FULL_TUNNEL));
+        assert_eq!(relay_unavailable(true, &split), None);
+        // Linux y macOS sí: el tráfico a la IP del hub sale por fuera mientras dura el relay.
+        assert_eq!(relay_unavailable(false, &full), None);
+        assert!(RELAY_WINDOWS_FULL_TUNNEL.starts_with("UDP bloqueado: el relay no está disponible"));
     }
 }
