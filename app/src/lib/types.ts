@@ -2,7 +2,7 @@
 
 export type ErrorKind =
   | "auth" | "tls" | "network" | "server" | "invalid_config" | "profile"
-  | "tunnel" | "permission" | "no_handshake" | "storage" | "session_active" | "cancelled" | "unsupported";
+  | "tunnel" | "permission" | "no_handshake" | "storage" | "session_active" | "session_expired" | "cancelled" | "unsupported";
 
 export type AuthMethod = "auto" | "ad" | "local";
 
@@ -72,6 +72,8 @@ export interface ConnectedInfo {
   server_version: string | null;
   /** Versión mínima que pide el servidor, solo si este cliente quedó viejo. */
   update_required: string | null;
+  /** Cuándo vence la sesión de este equipo en el servidor (ISO 8601); null si no vence. */
+  session_expires_at: string | null;
 }
 
 export type LinkMode = "trying" | "direct" | "relayed";

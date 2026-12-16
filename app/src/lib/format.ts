@@ -49,9 +49,21 @@ export const errorCopy: Record<ErrorKind, { title: string; hint: string }> = {
   no_handshake: { title: "El servidor no responde", hint: "Tu equipo no está dado de alta o el puerto UDP está bloqueado." },
   storage: { title: "Error de almacenamiento", hint: "No se pudo leer o guardar la configuración local." },
   session_active: { title: "Sesión abierta en otro equipo", hint: "Desconectá la VPN en el otro equipo y probá de nuevo." },
+  session_expired: { title: "Sesión vencida", hint: "Escribí tu contraseña y conectá de nuevo." },
   cancelled: { title: "Conexión cancelada", hint: "" },
   unsupported: { title: "No disponible todavía", hint: "Esta función llega en una próxima versión." },
 };
+
+/** Aviso cuando a la sesión del equipo le queda menos de un día (`session_expires_at`). */
+export function sessionExpiryNotice(expiresAt: string | null | undefined, nowSecs: number): string | null {
+  if (!expiresAt) return null;
+  const at = Date.parse(expiresAt) / 1000;
+  if (Number.isNaN(at)) return null;
+  const left = at - nowSecs;
+  if (left <= 0 || left >= 86_400) return null;
+  const when = left < 3_600 ? `${Math.max(1, Math.round(left / 60))} min` : `${Math.round(left / 3_600)} h`;
+  return `Tu sesión vence en ${when}. Después vas a tener que volver a iniciar sesión.`;
+}
 
 export function hostOf(url: string): string {
   try {

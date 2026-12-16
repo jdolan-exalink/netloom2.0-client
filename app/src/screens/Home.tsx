@@ -2,7 +2,7 @@ import { ArrowDown, ArrowUp, ChevronDown, Copy, FileText, Loader2, MoreVertical,
 import { useEffect, useRef, useState } from "react";
 import { Button, LogoMark, PasswordInput, TextInput, cx } from "../components/ui";
 import { useApp } from "../lib/app";
-import { bytes, clock, errorCopy, hostOf, stepLabel } from "../lib/format";
+import { bytes, clock, errorCopy, hostOf, sessionExpiryNotice, stepLabel } from "../lib/format";
 import type { ConnState, LinkMode, MeshInfo } from "../lib/types";
 
 function useNow() {
@@ -284,6 +284,8 @@ function Footer() {
   const active = snap.profiles.find((p) => p.id === snap.active_id) ?? null;
   const c = state.state === "connected" ? state : null;
   const exit = c ? c.endpoint : active ? hostOf(active.base_url) : "—";
+  const now = useNow();
+  const expiry = sessionExpiryNotice(c?.session_expires_at, now);
 
   return (
     <div className="rounded-2xl bg-white px-4 py-1 shadow-[0_1px_3px_rgba(15,27,51,0.08)] dark:bg-slate-900/70 dark:shadow-none dark:ring-1 dark:ring-white/[.06]">
@@ -296,6 +298,7 @@ function Footer() {
           El servidor pide NetLoom {c.update_required} o más nuevo. Actualizá el cliente.
         </div>
       )}
+      {expiry && <div className="my-1 rounded-xl bg-amber-50 px-3 py-2 text-[12px] text-amber-800 dark:bg-amber-400/10 dark:text-amber-200">{expiry}</div>}
       <div className="flex items-center justify-between py-2.5">
         <span className="text-[12px] text-slate-500 dark:text-slate-400">Tráfico</span>
         <span className="flex items-center gap-3 font-mono text-[13px] tabular-nums" title={c ? `Total: ↓ ${bytes(c.stats?.rx_bytes)}  ↑ ${bytes(c.stats?.tx_bytes)}` : undefined}>
