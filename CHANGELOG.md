@@ -28,10 +28,30 @@ Lo más nuevo, primero.
   sin `.exe` (Toolhelp32 y `QueryFullProcessImageNameW`); en Linux exacto (`/proc`). macOS
   todavía no los lee y no los manda (sin dato).
 
+- **STUN** (servidor 2.1 con `stun_port` en `/settings`): tipo de NAT (`cone`, `symmetric`,
+  `blocked`, `unknown`) en `POST /mesh/candidates` (`nat_type`), medido al conectar desde el
+  puerto de WireGuard (antes de levantar el túnel) y después cada 5 min y al cambiar de red
+  desde un puerto efímero. La dirección pública del puerto de WireGuard va como candidato más.
+  Codificación STUN propia (`stun.rs`) con tests: XOR-MAPPED-ADDRESS IPv4/IPv6, transacción,
+  vector del RFC 5769.
+- **Relay TLS** (`relay_port`, TCP 7773): sin handshake por UDP en 10 s, el túnel con el hub va
+  por el relay (proxy UDP en `127.0.0.1`, TLS con la huella fijada del nodo, saludo
+  `NLRELAY1 <token> [<peer_id>]`, frames de 2 bytes de largo). Cada 5 min (con backoff hasta 1 h)
+  prueba si UDP volvió y vuelve. La interfaz muestra «Conectado por relay».
+- **Firewall local del mesh:** aplica las reglas `inbound` de `GET /mesh` (nftables en Linux,
+  por `netloom-helper`; Firewall de Windows) y lo informa con `firewall: true`. Así el servidor
+  arma enlaces directos también entre equipos con acceso parcial. Sin firewall (macOS, sin nft,
+  helper viejo o firewall de Windows apagado) los pares con acceso parcial siguen por el hub.
+- Interfaz: cada equipo del mesh como Directo, Probando, Por servidor o Por relay; tipo de NAT
+  de este equipo y si el firewall local está activo.
+
 ### Compatibilidad
 - Un servidor que no manda estos campos funciona igual: la sesión no vence, no se mandan
   procesos y las redes locales van igual (el servidor viejo las ignora). Las sesiones guardadas
   por versiones anteriores se siguen leyendo.
+- Sin `stun_port` ni `relay_port` (servidor 2.0 o con STUN/relay apagados) no hay STUN ni relay
+  y la conexión se comporta como antes. `firewall` y `nat_type` en `/mesh/candidates` los ignora
+  un servidor 2.0. Un `netloom-helper` viejo rechaza las reglas y la app sigue sin firewall local.
 
 ## 2.1.1 (2026-12-15)
 
