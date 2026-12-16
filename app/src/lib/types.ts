@@ -74,6 +74,8 @@ export interface ConnectedInfo {
   update_required: string | null;
   /** Cuándo vence la sesión de este equipo en el servidor (ISO 8601); null si no vence. */
   session_expires_at: string | null;
+  /** El túnel con el servidor va por el relay TLS (la red bloquea UDP). */
+  via_relay: boolean;
 }
 
 export type LinkMode = "trying" | "direct" | "relayed";
@@ -91,7 +93,13 @@ export interface MeshInfo {
   disabled_locally: boolean;
   listen_port: number | null;
   links: MeshLinkView[];
+  /** Tipo de NAT de este equipo (STUN); null si el servidor no tiene STUN. */
+  nat_type: NatType | null;
+  /** Las reglas del mesh se aplican con el firewall del equipo. */
+  firewall: boolean;
 }
+
+export type NatType = "cone" | "symmetric" | "blocked" | "unknown";
 
 export type ConnState =
   | { state: "disconnected" }

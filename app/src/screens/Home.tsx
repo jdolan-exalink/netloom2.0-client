@@ -3,7 +3,7 @@ import { useEffect, useRef, useState } from "react";
 import { Button, LogoMark, PasswordInput, TextInput, cx } from "../components/ui";
 import { useApp } from "../lib/app";
 import { bytes, clock, errorCopy, hostOf, sessionExpiryNotice, stepLabel } from "../lib/format";
-import type { ConnState, LinkMode, MeshInfo } from "../lib/types";
+import type { ConnState, LinkMode, MeshInfo, NatType } from "../lib/types";
 
 function useNow() {
   const [now, setNow] = useState(() => Date.now() / 1000);
@@ -227,7 +227,15 @@ function Online() {
         {title}
       </p>
       <p className="mt-0.5 font-mono text-[13px] tabular-nums text-slate-500 dark:text-slate-400">{sub}</p>
-      {state.state === "connected" && <Mesh mesh={state.mesh} />}
+      {state.state === "connected" && state.via_relay && (
+        <p
+          className="mt-2 rounded-full bg-amber-50 px-3 py-1 text-[11px] font-semibold text-amber-800 dark:bg-amber-400/10 dark:text-amber-200"
+          title="La red no deja pasar UDP: el túnel va por una conexión TLS al servidor (más lenta). Vuelve a UDP solo cuando se pueda."
+        >
+          Conectado por relay
+        </p>
+      )}
+      {state.state === "connected" && <Mesh mesh={state.mesh} viaRelay={state.via_relay} />}
     </div>
   );
 }
@@ -238,11 +246,25 @@ const linkCopy: Record<LinkMode, { label: string; dot: string; text: string }> =
   relayed: { label: "Por servidor", dot: "bg-slate-400", text: "text-slate-500 dark:text-slate-400" },
 };
 
+const natCopy: Record<NatType, { label: string; hint: string }> = {
+  cone: { label: "NAT cono", hint: "Los enlaces directos pueden andar." },
+  symmetric: { label: "NAT simétrico", hint: "Los enlaces directos solo andan con equipos que no tengan NAT simétrico." },
+  blocked: { label: "UDP bloqueado", hint: "La red no deja pasar UDP: todo va por el servidor." },
+  unknown: { label: "NAT sin determinar", hint: "No se pudo medir el tipo de NAT." },
+};
+
+/** Cómo llega el tráfico a un equipo: directo, por el servidor o por el relay del servidor. */
+function linkLabel(mode: LinkMode, viaRelay: boolean) {
+  if (mode === "relayed" && viaRelay) return { ...linkCopy.relayed, label: "Por relay" };
+  return linkCopy[mode];
+}
+
 /** Enlaces directos del mesh (NetLoom 2.0). Solo aparece si el servidor tiene el mesh activo. */
-function Mesh({ mesh }: { mesh: MeshInfo }) {
+function Mesh({ mesh, viaRelay }: { mesh: MeshInfo; viaRelay: boolean }) {
   if (mesh.disabled_locally || !mesh.server_enabled) return null;
   const direct = mesh.links.filter((l) => l.mode === "direct").length;
   const shown = mesh.links.slice(0, 4);
+  const nat = viaRelay ? natCopy.blocked : mesh.nat_type ? natCopy[mesh.nat_type] : null;
   return (
     <div className="mt-6 w-full max-w-[300px] animate-fade-up">
       <p className="mb-1.5 flex items-center justify-between px-1 text-[11px] font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
@@ -251,10 +273,16 @@ function Mesh({ mesh }: { mesh: MeshInfo }) {
           {mesh.links.length === 0 ? "sin equipos en línea" : `${direct} de ${mesh.links.length} directos`}
         </span>
       </p>
+      {(nat || mesh.firewall) && (
+        <p className="mb-1.5 flex items-center justify-between px-1 text-[11px] text-slate-500 dark:text-slate-400">
+          <span title={nat?.hint}>{nat ? `Este equipo: ${nat.label}` : ""}</span>
+          {mesh.firewall && <span title="Lo que cada equipo puede abrir en este se controla con el firewall local.">Firewall local</span>}
+        </p>
+      )}
       {shown.length > 0 && (
         <ul className="rounded-2xl bg-white px-3 py-1 shadow-[0_1px_3px_rgba(15,27,51,0.08)] dark:bg-slate-900/70 dark:shadow-none dark:ring-1 dark:ring-white/[.06]">
           {shown.map((l) => {
-            const c = linkCopy[l.mode];
+            const c = linkLabel(l.mode, viaRelay);
             return (
               <li
                 key={l.peer_id}
