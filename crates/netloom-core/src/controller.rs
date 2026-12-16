@@ -11,8 +11,14 @@
 //!       │                         ▼                                               ▼
 //!       └──Disconnect────────── Failed ◀── error de credenciales ─────────── Reconnecting (backoff)
 //! ```
+//!
+//! **Sesión vencida** (`session_expired` en `GET /config`, en el delta o en la respuesta del
+//! latido, o un 401 «Device session expired»): se baja el túnel, se borran la sesión **y la
+//! contraseña guardada** del nodo y queda `Failed { kind: SessionExpired }`. No se vuelve a
+//! entrar solo con la contraseña guardada: el servidor pide que la persona inicie sesión de
+//! nuevo, así que la app espera a que la escriba (y no entra en un bucle de logins).
 
-use crate::api::{ControlPlane, ControlPlaneFactory, Session, StatusReport, TunnelStatus};
+use crate::api::{ConfigFlags, ControlPlane, ControlPlaneFactory, HeartbeatReply, Session, StatusReport, TunnelStatus, SESSION_EXPIRED_MESSAGE};
 use crate::error::{Error, ErrorKind, Result};
 use crate::mesh::{local_candidates, Mesh, MeshLinkView};
 use crate::profile::Profile;
@@ -69,6 +75,9 @@ pub struct ConnectedInfo {
     pub server_version: Option<String>,
     /// Versión mínima que pide el servidor, solo si este cliente es más viejo.
     pub update_required: Option<String>,
+    /// Cuándo vence la sesión de este equipo en el servidor (`None`: no vence o el servidor no
+    /// lo informa). La interfaz avisa cuando falta menos de un día.
+    pub session_expires_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 /// Estado del mesh para la UI.
@@ -164,6 +173,8 @@ pub struct Deps {
     pub timing: Timing,
     /// Última postura leída del equipo ([`crate::posture::spawn_collector`]); va en cada latido.
     pub posture: watch::Receiver<Option<crate::posture::Posture>>,
+    /// Interfaces y procesos del equipo, leídos en cada latido (`local_networks`, `processes`).
+    pub probe: crate::posture::Probe,
 }
 
 /// Lo que la UI usa para hablar con el actor.
@@ -226,6 +237,10 @@ struct Active {
     mesh: Mesh,
     /// Redes de la VPN (para no reportar como candidato una IP que cae adentro).
     vpn_nets: Vec<ipnet::IpNet>,
+    /// Direcciones del túnel: no son redes locales del equipo.
+    tunnel_ips: Vec<IpAddr>,
+    /// Procesos que pide el servidor (`posture.processes`), el último pedido recibido.
+    wanted_processes: Option<Vec<String>>,
 }
 
 enum Interrupt {
@@ -371,7 +386,17 @@ impl Actor {
             }
             other => other?,
         };
+        let flags = ConfigFlags::from_json(&raw);
+        if flags.session_expired {
+            // Sin login silencioso con la contraseña guardada: la persona tiene que entrar de nuevo.
+            self.forget_credentials(profile.id);
+            return Err(Error::new(ErrorKind::SessionExpired, SESSION_EXPIRED_MESSAGE).into());
+        }
         let (cfg, mut info) = self.build_config(&profile, &raw)?;
+        info.session_expires_at = flags.session_expires_at.or(session.session_expires_at);
+        if let Some(at) = info.session_expires_at {
+            info!("[auth] la sesión del equipo vence el {}", at.format("%Y-%m-%d %H:%M UTC"));
+        }
         // Versión del servidor: no bloquea la conexión si no contesta.
         if let Ok(Ok(st)) = tokio::time::timeout(Duration::from_secs(5), api.client_settings()).await {
             apply_versions(&mut info, &st);
@@ -419,6 +444,8 @@ impl Actor {
             grace_until,
             mesh: Mesh::default(),
             vpn_nets,
+            tunnel_ips: cfg.addresses.iter().map(|n| n.addr()).collect(),
+            wanted_processes: flags.processes,
         });
         // Primer latido (confirma la revisión aplicada) y primera vuelta del mesh, ya.
         self.on_heartbeat().await;
@@ -538,6 +565,7 @@ impl Actor {
             },
             server_version: None,
             update_required: None,
+            session_expires_at: None,
         };
         Ok((cfg, info))
     }
@@ -606,7 +634,10 @@ impl Actor {
                 return;
             }
             if let Some((e, pk)) = self.last_error.take() {
-                if matches!(e.kind, ErrorKind::Auth | ErrorKind::Profile | ErrorKind::InvalidConfig | ErrorKind::Tls) {
+                if matches!(
+                    e.kind,
+                    ErrorKind::Auth | ErrorKind::Profile | ErrorKind::InvalidConfig | ErrorKind::Tls | ErrorKind::SessionExpired
+                ) {
                     self.set(ConnState::Failed { kind: e.kind, message: e.message, client_public_key: pk });
                     return;
                 }
@@ -620,6 +651,10 @@ impl Actor {
         let (profile, api) = (active.profile.clone(), active.api.clone());
         let session = match self.session_for(&profile, &api, false).await {
             Ok(s) => s,
+            Err(FlowError::Failed(e, _)) if e.kind == ErrorKind::SessionExpired => {
+                self.expire_session().await;
+                return;
+            }
             Err(FlowError::Failed(e, _)) => {
                 warn!("[sync] sesión: {e}");
                 return;
@@ -631,7 +666,15 @@ impl Actor {
         };
         let rev = self.deps.store.lock().unwrap().revision(profile.id);
         let delta = match api.delta(&session, rev).await {
+            Ok(d) if d.session_expired => {
+                self.expire_session().await;
+                return;
+            }
             Ok(d) => d,
+            Err(e) if e.kind == ErrorKind::SessionExpired => {
+                self.expire_session().await;
+                return;
+            }
             Err(e) => {
                 if e.kind == ErrorKind::Auth {
                     self.session = None;
@@ -645,22 +688,41 @@ impl Actor {
             return;
         }
         info!("[sync] el servidor tiene cambios (revisión {:?})", delta.current_revision);
-        let applied = async {
-            let raw = api.fetch_config(&session).await?;
-            let (cfg, info) = self.build_config(&profile, &raw)?;
-            Ok::<_, Error>((cfg, info))
+        let raw = match api.fetch_config(&session).await {
+            Ok(raw) => raw,
+            Err(e) if e.kind == ErrorKind::SessionExpired => {
+                self.expire_session().await;
+                return;
+            }
+            Err(e) => {
+                warn!("[sync] nueva config rechazada: {e}");
+                return;
+            }
+        };
+        // Vencida, la config llega sin rutas: se mira antes de validarla.
+        let flags = ConfigFlags::from_json(&raw);
+        if flags.session_expired {
+            self.expire_session().await;
+            return;
         }
-        .await;
-        let (cfg, mut info) = match applied {
+        let (cfg, mut info) = match self.build_config(&profile, &raw) {
             Ok(x) => x,
             Err(e) => {
                 warn!("[sync] nueva config rechazada: {e}");
                 return;
             }
         };
-        if let Some(a) = &self.active {
+        if let Some(a) = self.active.as_mut() {
             info.server_version = a.info.server_version.clone();
             info.update_required = a.info.update_required.clone();
+            info.session_expires_at = flags.session_expires_at.or(session.session_expires_at);
+            if a.info.session_expires_at != info.session_expires_at {
+                a.info.session_expires_at = info.session_expires_at;
+                self.state.send_replace(ConnState::Connected(Box::new(a.info.clone())));
+            }
+            if flags.processes.is_some() {
+                a.wanted_processes = flags.processes;
+            }
         }
         let changed = self.active.as_ref().is_some_and(|a| a.conf_text != cfg.to_conf());
         if !changed {
@@ -681,6 +743,7 @@ impl Actor {
             // La interfaz se recreó sin los peers directos: el mesh arranca de cero.
             a.mesh.forget();
             a.vpn_nets = cfg.allowed_ips.iter().chain(cfg.addresses.iter()).copied().collect();
+            a.tunnel_ips = cfg.addresses.iter().map(|n| n.addr()).collect();
             a.info = info;
             self.state.send_replace(ConnState::Connected(Box::new(a.info.clone())));
         }
@@ -698,6 +761,10 @@ impl Actor {
         // Renueva el token si venció (NetLoom 2.0 no tiene refresh para clientes: es un login).
         let session = match self.session_for(&profile, &api, false).await {
             Ok(s) => s,
+            Err(FlowError::Failed(e, _)) if e.kind == ErrorKind::SessionExpired => {
+                self.expire_session().await;
+                return;
+            }
             Err(FlowError::Failed(e, _)) => {
                 warn!("[api] latido: sesión: {e}");
                 return;
@@ -712,21 +779,70 @@ impl Actor {
             applied_revision: Some(revision),
             bytes_sent: stats.map(|s| s.tx_bytes),
             bytes_received: stats.map(|s| s.rx_bytes),
-            posture: self.deps.posture.borrow().clone(),
+            posture: self.posture_report(),
         };
-        if let Err(e) = api.report_status(&session, &report).await {
-            if e.kind == ErrorKind::Auth {
-                // Token vencido: el próximo sync hace login de nuevo.
-                self.session = None;
-                let _ = self.deps.secrets.delete(profile.id, SecretKind::Session);
+        let reply: HeartbeatReply = match api.report_status(&session, &report).await {
+            Ok(r) => r,
+            Err(e) if e.kind == ErrorKind::SessionExpired => {
+                self.expire_session().await;
+                return;
             }
-            warn!("[api] latido: {e}");
+            Err(e) => {
+                if e.kind == ErrorKind::Auth {
+                    // Token vencido: el próximo sync hace login de nuevo.
+                    self.session = None;
+                    let _ = self.deps.secrets.delete(profile.id, SecretKind::Session);
+                }
+                warn!("[api] latido: {e}");
+                return;
+            }
+        };
+        if reply.session_expired {
+            self.expire_session().await;
             return;
+        }
+        if let (Some(list), Some(a)) = (reply.processes, self.active.as_mut()) {
+            if a.wanted_processes.as_ref() != Some(&list) {
+                info!("[postura] el servidor pide {} procesos", list.len());
+            }
+            a.wanted_processes = Some(list);
         }
         if !profile.mesh || self.active.as_ref().map_or(true, |a| self.mesh_unsupported(a)) {
             return;
         }
         self.mesh_round(&api, &session, &profile).await;
+    }
+
+    /// Postura para el latido: la última leída ([`crate::posture::spawn_collector`]) más las redes
+    /// locales y los procesos que pide el servidor, leídos ahora.
+    fn posture_report(&self) -> Option<crate::posture::Posture> {
+        use crate::posture::{local_networks, match_processes};
+        let mut p = self.deps.posture.borrow().clone()?;
+        let a = self.active.as_ref()?;
+        let probe = &self.deps.probe;
+        p.local_networks = Some(local_networks(&(probe.interfaces)(), &[crate::tunnel::INTERFACE], &a.tunnel_ips));
+        p.processes = match a.wanted_processes.as_deref() {
+            Some(wanted) if !wanted.is_empty() => (probe.processes)().map(|running| match_processes(wanted, &running, probe.rules)),
+            _ => None,
+        };
+        Some(p)
+    }
+
+    /// Borra la sesión y la contraseña guardadas del nodo: después de un vencimiento, entrar
+    /// de nuevo es algo que hace la persona, no la app.
+    fn forget_credentials(&mut self, profile_id: Uuid) {
+        warn!("[auth] la sesión del equipo venció en el servidor: hay que volver a iniciar sesión");
+        self.session = None;
+        let _ = self.deps.secrets.delete(profile_id, SecretKind::Session);
+        let _ = self.deps.secrets.delete(profile_id, SecretKind::Password);
+    }
+
+    /// La sesión del equipo venció: túnel abajo, credenciales borradas y a la pantalla de login.
+    async fn expire_session(&mut self) {
+        let Some(pid) = self.active.as_ref().map(|a| a.profile.id) else { return };
+        self.teardown().await;
+        self.forget_credentials(pid);
+        self.set(ConnState::Failed { kind: ErrorKind::SessionExpired, message: SESSION_EXPIRED_MESSAGE.into(), client_public_key: None });
     }
 
     /// Un servidor 1.x (o un backend sin mesh, como Android por ahora) no tiene mesh:

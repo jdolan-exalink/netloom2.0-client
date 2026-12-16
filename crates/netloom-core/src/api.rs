@@ -22,6 +22,10 @@ pub struct Session {
     pub access_token: Secret,
     pub expires_at: DateTime<Utc>,
     pub peer_id: Option<String>,
+    /// Cuándo vence la sesión del equipo en el servidor («vencimiento de sesión»); `None` si
+    /// no vence o el servidor no lo informa. No es el vencimiento del token.
+    #[serde(default)]
+    pub session_expires_at: Option<DateTime<Utc>>,
 }
 
 impl Session {
@@ -35,6 +39,70 @@ impl Session {
 pub struct Delta {
     pub has_changes: bool,
     pub current_revision: Option<i64>,
+    /// La sesión del equipo venció (si el servidor lo informa acá).
+    pub session_expired: bool,
+}
+
+/// Respuesta del latido (`POST /status`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HeartbeatReply {
+    /// La sesión del equipo venció: hay que bajar el túnel y pedir un login nuevo.
+    pub session_expired: bool,
+    /// Procesos que pide el servidor (`posture.processes`); `None` si no los manda.
+    pub processes: Option<Vec<String>>,
+}
+
+impl HeartbeatReply {
+    pub fn from_json(v: &Value) -> Self {
+        Self { session_expired: flag(v, "session_expired"), processes: posture_processes(v) }
+    }
+}
+
+/// Lo que `GET /config` dice además del túnel: vencimiento de la sesión y procesos a buscar.
+/// Un servidor viejo no manda nada de esto: no vence y no pide procesos.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ConfigFlags {
+    pub session_expired: bool,
+    pub session_expires_at: Option<DateTime<Utc>>,
+    pub processes: Option<Vec<String>>,
+}
+
+impl ConfigFlags {
+    pub fn from_json(v: &Value) -> Self {
+        Self {
+            session_expired: flag(v, "session_expired"),
+            session_expires_at: v.get("session_expires_at").and_then(parse_time),
+            processes: posture_processes(v),
+        }
+    }
+}
+
+fn flag(v: &Value, key: &str) -> bool {
+    v.get(key).and_then(Value::as_bool).unwrap_or(false)
+}
+
+/// `posture.processes`, saneado ([`crate::posture::wanted_processes`]).
+fn posture_processes(v: &Value) -> Option<Vec<String>> {
+    let list = v.get("posture")?.get("processes")?.as_array()?;
+    Some(crate::posture::wanted_processes(list))
+}
+
+/// Fecha ISO 8601 del servidor. Sin zona horaria se toma como UTC.
+pub fn parse_time(v: &Value) -> Option<DateTime<Utc>> {
+    let s = v.as_str()?.trim();
+    if let Ok(t) = DateTime::parse_from_rfc3339(s) {
+        return Some(t.with_timezone(&Utc));
+    }
+    chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.f").ok().map(|n| n.and_utc())
+}
+
+/// Mensaje cuando el servidor dio por vencida la sesión del equipo.
+pub const SESSION_EXPIRED_MESSAGE: &str = "Tu sesión venció, volvé a iniciar sesión.";
+
+/// El detalle de un 401 dice que venció la sesión del equipo (`/refresh`: «Device session
+/// expired: sign in again»), no que el token o la contraseña estén mal.
+fn is_session_expired_detail(detail: &str) -> bool {
+    detail.to_ascii_lowercase().contains("session expired")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,7 +150,7 @@ pub trait ControlPlane: Send + Sync {
     async fn login(&self, username: &str, password: &Secret, auth: AuthMethod) -> Result<Session>;
     async fn fetch_config(&self, session: &Session) -> Result<Value>;
     async fn delta(&self, session: &Session, since_revision: i64) -> Result<Delta>;
-    async fn report_status(&self, session: &Session, report: &StatusReport) -> Result<()>;
+    async fn report_status(&self, session: &Session, report: &StatusReport) -> Result<HeartbeatReply>;
     async fn disconnect(&self, session: &Session) -> Result<()>;
 
     /// Versión del servidor y mínima de cliente. Sin autenticación.
@@ -202,6 +270,7 @@ impl HttpControlPlane {
         let body = resp.text().await.unwrap_or_default();
         let detail = server_detail(&body);
         Err(match status.as_u16() {
+            401 if is_session_expired_detail(&detail) => Error::new(ErrorKind::SessionExpired, SESSION_EXPIRED_MESSAGE),
             401 | 403 => Error::new(ErrorKind::Auth, "Usuario o contraseña incorrectos."),
             // Endpoint inexistente: servidor 1.x sin la función (por ejemplo, mesh).
             404 | 405 => Error::new(ErrorKind::Unsupported, format!("El servidor no tiene esta función{detail}")),
@@ -280,6 +349,7 @@ fn session_from_login(v: &Value) -> Result<Session> {
         access_token: Secret::new(token),
         expires_at: Utc::now() + Duration::seconds(expires_in),
         peer_id,
+        session_expires_at: v.get("session_expires_at").and_then(parse_time),
     })
 }
 
@@ -350,15 +420,17 @@ impl ControlPlane for HttpControlPlane {
         Ok(Delta {
             has_changes: v.get("has_changes").and_then(Value::as_bool).unwrap_or(false),
             current_revision: v.get("current_revision").and_then(Value::as_i64),
+            session_expired: flag(&v, "session_expired"),
         })
     }
 
-    async fn report_status(&self, s: &Session, r: &StatusReport) -> Result<()> {
-        let Some(peer) = peer_id_value(s) else { return Ok(()) };
+    async fn report_status(&self, s: &Session, r: &StatusReport) -> Result<HeartbeatReply> {
+        let Some(peer) = peer_id_value(s) else { return Ok(HeartbeatReply::default()) };
         let body = status_body(peer, r, self.pq_tls);
-        self.send(self.http.post(self.url("status")).json(&body).bearer_auth(s.access_token.expose()))
-            .await
-            .map(|_| ())
+        let resp = self.send(self.http.post(self.url("status")).json(&body).bearer_auth(s.access_token.expose())).await?;
+        // Un cuerpo que no se entiende no hace fallar el latido (servidores viejos: `{"status": "ok"}`).
+        let v: Value = resp.json().await.unwrap_or(Value::Null);
+        Ok(HeartbeatReply::from_json(&v))
     }
 
     async fn mesh_candidates(&self, s: &Session, listen_port: u16, endpoints: &[String]) -> Result<()> {
@@ -488,6 +560,62 @@ mod tests {
         assert_eq!(s.peer_id.as_deref(), Some("5"));
         assert!(s.is_fresh(Utc::now()));
         assert!(!s.is_fresh(Utc::now() + Duration::seconds(3600)));
+    }
+
+    #[test]
+    fn login_carries_the_device_session_expiry() {
+        let s = session_from_login(&json!({"access_token": "t", "device_id": 5, "session_expires_at": "2027-01-10T12:00:00+00:00"})).unwrap();
+        assert_eq!(s.session_expires_at.unwrap().to_rfc3339(), "2027-01-10T12:00:00+00:00");
+        // Sin zona: UTC. `null` o ausente (servidor viejo, o el equipo no vence): sin dato.
+        let s = session_from_login(&json!({"access_token": "t", "session_expires_at": "2027-01-10T12:00:00.5"})).unwrap();
+        assert_eq!(s.session_expires_at.unwrap().timestamp(), 1_799_582_400);
+        assert_eq!(session_from_login(&json!({"access_token": "t", "session_expires_at": null})).unwrap().session_expires_at, None);
+        assert_eq!(session_from_login(&json!({"access_token": "t"})).unwrap().session_expires_at, None);
+        assert_eq!(session_from_login(&json!({"access_token": "t", "session_expires_at": "mañana"})).unwrap().session_expires_at, None);
+    }
+
+    #[test]
+    fn sessions_stored_by_older_versions_still_load() {
+        let old = r#"{"access_token":"t","expires_at":"2026-12-16T10:00:00Z","peer_id":"5"}"#;
+        let s: Session = serde_json::from_str(old).unwrap();
+        assert_eq!(s.session_expires_at, None);
+    }
+
+    #[test]
+    fn config_flags_from_new_and_old_servers() {
+        let new = json!({"revision": 3, "session_expired": true, "session_expires_at": "2027-01-10T12:00:00Z",
+            "posture": {"status": "ok", "processes": ["C:\\EDR\\agent.exe", "", 5, "falcon", "falcon"]}});
+        let f = ConfigFlags::from_json(&new);
+        assert!(f.session_expired);
+        assert!(f.session_expires_at.is_some());
+        assert_eq!(f.processes, Some(vec!["C:\\EDR\\agent.exe".to_string(), "falcon".to_string()]));
+        // Servidor viejo: no vence, no pide procesos (None, distinto de una lista vacía).
+        assert_eq!(ConfigFlags::from_json(&json!({"revision": 3})), ConfigFlags::default());
+        assert_eq!(ConfigFlags::from_json(&json!({"posture": {"status": null}})).processes, None);
+        assert_eq!(ConfigFlags::from_json(&json!({"posture": {"processes": []}})).processes, Some(vec![]));
+        assert!(!ConfigFlags::from_json(&json!({"session_expired": "yes"})).session_expired);
+    }
+
+    #[test]
+    fn heartbeat_reply_from_new_and_old_servers() {
+        let r = HeartbeatReply::from_json(&json!({"status": "ok", "session_expired": true, "posture": {"processes": ["agent"]}}));
+        assert_eq!(r, HeartbeatReply { session_expired: true, processes: Some(vec!["agent".into()]) });
+        assert_eq!(HeartbeatReply::from_json(&json!({"status": "ok", "timestamp": "…"})), HeartbeatReply::default());
+        assert_eq!(HeartbeatReply::from_json(&Value::Null), HeartbeatReply::default());
+    }
+
+    #[test]
+    fn processes_list_is_capped_at_64() {
+        let many: Vec<Value> = (0..100).map(|i| json!(format!("p{i}"))).collect();
+        let f = ConfigFlags::from_json(&json!({"posture": {"processes": many}}));
+        assert_eq!(f.processes.unwrap().len(), crate::posture::MAX_PROCESSES);
+    }
+
+    #[test]
+    fn refresh_401_for_an_expired_device_session_is_not_a_bad_password() {
+        assert!(is_session_expired_detail(": Device session expired: sign in again"));
+        assert!(!is_session_expired_detail(": Invalid or expired refresh token"));
+        assert!(!is_session_expired_detail(": Invalid credentials"));
     }
 
     #[test]
@@ -652,6 +780,7 @@ pub mod demo {
                 access_token: Secret::new("demo"),
                 expires_at: Utc::now() + Duration::hours(1),
                 peer_id: Some("1".into()),
+                session_expires_at: None,
             })
         }
         async fn fetch_config(&self, _s: &Session) -> Result<Value> {
@@ -667,8 +796,8 @@ pub mod demo {
         async fn delta(&self, _s: &Session, _since: i64) -> Result<Delta> {
             Ok(Delta::default())
         }
-        async fn report_status(&self, _s: &Session, _r: &StatusReport) -> Result<()> {
-            Ok(())
+        async fn report_status(&self, _s: &Session, _r: &StatusReport) -> Result<HeartbeatReply> {
+            Ok(HeartbeatReply::default())
         }
         async fn mesh_candidates(&self, _s: &Session, _p: u16, _e: &[String]) -> Result<()> {
             Ok(())

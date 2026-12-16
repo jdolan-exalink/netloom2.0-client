@@ -337,6 +337,7 @@ fn start(app: &tauri::App, core: Core, demo: bool) -> tauri::Result<()> {
             local_ips: Arc::new(netloom_core::routing::local_ips),
             timing: Timing::default(),
             posture: netloom_core::posture::spawn_collector(),
+            probe: netloom_core::posture::Probe::system(),
         })
     });
     let auto = store.lock().unwrap().settings().auto_connect;

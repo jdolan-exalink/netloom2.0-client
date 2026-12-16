@@ -2,10 +2,11 @@
 //! El tiempo de tokio está pausado, así que los timeouts de 30 s corren al instante.
 
 use async_trait::async_trait;
-use netloom_core::api::{ClientSettings, ControlPlane, ControlPlaneFactory, Delta, Session, StatusReport, TunnelStatus};
+use netloom_core::api::{ClientSettings, ControlPlane, ControlPlaneFactory, Delta, HeartbeatReply, Session, StatusReport, TunnelStatus};
 use netloom_core::mesh::{LinkMode, MeshPlan};
 use netloom_core::profile::AuthMethod;
 use netloom_core::controller::{self, ConnState, ControllerHandle, Deps, Timing};
+use netloom_core::posture::{IfaceAddr, MatchRules, Posture, ProcInfo, Probe};
 use netloom_core::profile::Profile;
 use netloom_core::secret::Secret;
 use netloom_core::secrets::{MemoryStore, SecretKind, SecretStore};
@@ -36,17 +37,42 @@ struct FakeServer {
     candidates: Mutex<Vec<(u16, Vec<String>)>>,
     /// Lo que devuelve `GET /settings` (por defecto, un servidor 2.0 sin versiones).
     settings: Mutex<ClientSettings>,
+    /// Vencimiento de sesión: `session_expired` en config y latido.
+    expired: AtomicBool,
+    /// `session_expires_at` de la config (texto ISO), si hay.
+    expires_at: Mutex<Option<String>>,
+    /// `posture.processes` de la config; `None`: servidor viejo que no lo manda.
+    processes: Mutex<Option<Vec<String>>>,
+    /// `posture.processes` en la respuesta del latido.
+    beat_processes: Mutex<Option<Vec<String>>>,
+    /// El latido no informa el vencimiento (solo la config).
+    beat_hides_expiry: AtomicBool,
+    /// Posturas completas recibidas en los latidos.
+    reports: Mutex<Vec<Option<Posture>>>,
 }
 
 impl FakeServer {
     fn config(&self) -> Value {
-        json!({
+        let expired = self.expired.load(Ordering::SeqCst);
+        // Vencida, la config llega sin rutas (como la manda el servidor).
+        let allowed = if expired { vec![] } else { self.allowed.lock().unwrap().clone() };
+        let mut v = json!({
             "peer": {"private_key": PRIV, "address": "100.79.0.6/32", "dns": "1.1.1.1"},
             "server": {"public_key": SRV, "endpoint": "vpn.example.com", "port": 51820},
-            "interface": {"allowed_ips": self.allowed.lock().unwrap().clone()},
+            "interface": {"allowed_ips": allowed},
             "metadata": {"peer_id": 7},
             "revision": self.revision.load(Ordering::SeqCst),
-        })
+        });
+        if expired {
+            v["session_expired"] = json!(true);
+        }
+        if let Some(at) = self.expires_at.lock().unwrap().clone() {
+            v["session_expires_at"] = json!(at);
+        }
+        if let Some(p) = self.processes.lock().unwrap().clone() {
+            v["posture"] = json!({"status": "ok", "processes": p});
+        }
+        v
     }
 }
 
@@ -65,6 +91,7 @@ impl ControlPlane for FakeServer {
             access_token: Secret::new("tok"),
             expires_at: chrono::Utc::now() + chrono::Duration::hours(1),
             peer_id: Some("7".into()),
+            session_expires_at: None,
         })
     }
     async fn fetch_config(&self, _s: &Session) -> netloom_core::error::Result<Value> {
@@ -72,15 +99,19 @@ impl ControlPlane for FakeServer {
     }
     async fn delta(&self, _s: &Session, since: i64) -> netloom_core::error::Result<Delta> {
         let cur = self.revision.load(Ordering::SeqCst);
-        Ok(Delta { has_changes: cur > since, current_revision: Some(cur) })
+        Ok(Delta { has_changes: cur > since, current_revision: Some(cur), session_expired: false })
     }
-    async fn report_status(&self, _s: &Session, r: &StatusReport) -> netloom_core::error::Result<()> {
+    async fn report_status(&self, _s: &Session, r: &StatusReport) -> netloom_core::error::Result<HeartbeatReply> {
         self.statuses.lock().unwrap().push(r.status);
         self.postures.lock().unwrap().push(r.posture.as_ref().and_then(|p| p.hostname.clone()));
+        self.reports.lock().unwrap().push(r.posture.clone());
         if let Some(rev) = r.applied_revision {
             self.applied.lock().unwrap().push(rev);
         }
-        Ok(())
+        Ok(HeartbeatReply {
+            session_expired: self.expired.load(Ordering::SeqCst) && !self.beat_hides_expiry.load(Ordering::SeqCst),
+            processes: self.beat_processes.lock().unwrap().clone(),
+        })
     }
     async fn mesh_candidates(&self, _s: &Session, port: u16, eps: &[String]) -> netloom_core::error::Result<()> {
         if self.mesh.lock().unwrap().is_none() {
@@ -123,6 +154,23 @@ struct Harness {
     _dir: tempfile::TempDir,
 }
 
+/// Un equipo Linux con Wi-Fi, Docker, loopback, link-local y el túnel levantado.
+fn fake_probe() -> Probe {
+    let a = |name: &str, ip: &str, prefix: u8| IfaceAddr { name: name.into(), ip: ip.parse().unwrap(), prefix };
+    let ifaces = vec![
+        a("lo", "127.0.0.1", 8),
+        a("wlan0", "192.168.70.20", 24),
+        a("wlan0", "fe80::1", 64),
+        a("docker0", "172.17.0.1", 16),
+        a("netloom0", "100.79.0.6", 32),
+    ];
+    Probe {
+        interfaces: Arc::new(move || ifaces.clone()),
+        processes: Arc::new(|| Some(vec![ProcInfo { names: vec!["falcon-sensor".into()], path: Some("/opt/CrowdStrike/falcon-sensor".into()) }])),
+        rules: MatchRules::for_os("linux"),
+    }
+}
+
 fn harness(password: &str) -> Harness {
     let dir = tempfile::tempdir().unwrap();
     let mut store = Store::open(dir.path()).unwrap();
@@ -141,6 +189,7 @@ fn harness(password: &str) -> Harness {
         local_ips: Arc::new(|| vec!["192.168.70.20".parse().unwrap()]),
         timing: Timing::default(),
         posture: tokio::sync::watch::channel(Some(netloom_core::posture::linux_from("6.8.0", "ana-nb", None))).1,
+        probe: fake_probe(),
     });
     Harness { handle, server, backend, secrets, store, _dir: dir }
 }
@@ -389,4 +438,121 @@ async fn no_update_notice_when_the_client_is_new_enough() {
     let ConnState::Connected(info) = s else { unreachable!() };
     assert_eq!(info.server_version.as_deref(), Some("2.1.0"));
     assert_eq!(info.update_required, None);
+}
+
+fn failed_kind(s: &ConnState) -> Option<ErrorKind> {
+    match s {
+        ConnState::Failed { kind, .. } => Some(*kind),
+        _ => None,
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn expired_session_in_heartbeat_tears_down_and_waits_for_the_person() {
+    let h = harness("correcta");
+    h.handle.connect();
+    wait_for(&h.handle, connected, Duration::from_secs(60)).await;
+    let pid = h.store.lock().unwrap().active().unwrap().id;
+    h.server.expired.store(true, Ordering::SeqCst);
+    let s = wait_for(&h.handle, |s| failed_kind(s).is_some(), Duration::from_secs(30)).await;
+    let ConnState::Failed { kind, message, .. } = s else { unreachable!() };
+    assert_eq!(kind, ErrorKind::SessionExpired);
+    assert_eq!(message, "Tu sesión venció, volvé a iniciar sesión.");
+    assert!(!h.backend.is_up(), "túnel abajo");
+    // Sesión y contraseña borradas: no hay login silencioso.
+    assert!(h.secrets.get(pid, SecretKind::Session).unwrap().is_none());
+    assert!(h.secrets.get(pid, SecretKind::Password).unwrap().is_none());
+    // Sin bucle: no reintenta solo, aunque tenga reconexión automática.
+    tokio::time::sleep(Duration::from_secs(300)).await;
+    assert_eq!(h.server.logins.load(Ordering::SeqCst), 1);
+    assert_eq!(failed_kind(&h.handle.current()), Some(ErrorKind::SessionExpired));
+    // La persona escribe la contraseña de nuevo: conecta.
+    h.server.expired.store(false, Ordering::SeqCst);
+    h.secrets.set(pid, SecretKind::Password, &Secret::new("correcta")).unwrap();
+    h.handle.connect();
+    wait_for(&h.handle, connected, Duration::from_secs(60)).await;
+    assert_eq!(h.server.logins.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn expired_config_at_connect_does_not_bring_the_tunnel_up() {
+    let h = harness("correcta");
+    h.server.expired.store(true, Ordering::SeqCst);
+    h.handle.connect();
+    let s = wait_for(&h.handle, |s| failed_kind(s).is_some(), Duration::from_secs(60)).await;
+    assert_eq!(failed_kind(&s), Some(ErrorKind::SessionExpired));
+    assert_eq!(h.backend.up_calls(), 0);
+    let pid = h.store.lock().unwrap().active().unwrap().id;
+    assert!(h.secrets.get(pid, SecretKind::Password).unwrap().is_none());
+    // Conectar de nuevo sin contraseña: pide la contraseña, no entra solo.
+    h.handle.connect();
+    let s = wait_for(&h.handle, |s| failed_kind(s) == Some(ErrorKind::Profile), Duration::from_secs(60)).await;
+    assert!(matches!(s, ConnState::Failed { .. }));
+    assert_eq!(h.server.logins.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn expired_session_found_by_the_periodic_sync() {
+    let h = harness("correcta");
+    h.handle.connect();
+    wait_for(&h.handle, connected, Duration::from_secs(60)).await;
+    // El vencimiento da una revisión nueva; la config llega vencida (el latido no lo dice,
+    // como un servidor que solo lo informa en la config).
+    h.server.beat_hides_expiry.store(true, Ordering::SeqCst);
+    h.server.revision.store(2, Ordering::SeqCst);
+    h.server.expired.store(true, Ordering::SeqCst);
+    let s = wait_for(&h.handle, |s| failed_kind(s).is_some(), Duration::from_secs(120)).await;
+    assert_eq!(failed_kind(&s), Some(ErrorKind::SessionExpired));
+    assert!(!h.backend.is_up());
+}
+
+#[tokio::test(start_paused = true)]
+async fn shows_when_the_device_session_expires() {
+    let h = harness("correcta");
+    *h.server.expires_at.lock().unwrap() = Some("2027-01-10T12:00:00Z".into());
+    h.handle.connect();
+    let s = wait_for(&h.handle, connected, Duration::from_secs(60)).await;
+    let ConnState::Connected(info) = s else { unreachable!() };
+    assert_eq!(info.session_expires_at.unwrap().to_rfc3339(), "2027-01-10T12:00:00+00:00");
+    let v = serde_json::to_value(&*info).unwrap();
+    assert_eq!(v["session_expires_at"], json!("2027-01-10T12:00:00Z"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn heartbeat_reports_local_networks_and_the_processes_asked_for() {
+    let h = harness("correcta");
+    *h.server.processes.lock().unwrap() = Some(vec!["falcon-sensor".into(), "/opt/edr/agent".into()]);
+    h.handle.connect();
+    wait_for(&h.handle, connected, Duration::from_secs(60)).await;
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    let p = h.server.reports.lock().unwrap().last().cloned().flatten().unwrap();
+    // Sin loopback, link-local ni el túnel; llevadas a red.
+    assert_eq!(p.local_networks.unwrap(), vec!["172.17.0.0/16".to_string(), "192.168.70.0/24".to_string()]);
+    let procs = p.processes.unwrap();
+    assert_eq!(procs.len(), 2);
+    assert!(procs["falcon-sensor"]);
+    assert!(!procs["/opt/edr/agent"]);
+
+    // El latido trae una lista nueva: se usa la última.
+    *h.server.beat_processes.lock().unwrap() = Some(vec!["/opt/CrowdStrike/falcon-sensor".into()]);
+    tokio::time::sleep(Duration::from_secs(21)).await;
+    let p = h.server.reports.lock().unwrap().last().cloned().flatten().unwrap();
+    let procs = p.processes.unwrap();
+    assert_eq!(procs.keys().collect::<Vec<_>>(), vec!["/opt/CrowdStrike/falcon-sensor"]);
+    assert!(procs["/opt/CrowdStrike/falcon-sensor"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn old_server_gets_networks_but_no_processes() {
+    let h = harness("correcta");
+    h.handle.connect();
+    wait_for(&h.handle, connected, Duration::from_secs(60)).await;
+    tokio::time::sleep(Duration::from_secs(12)).await;
+    let reports = h.server.reports.lock().unwrap().clone();
+    assert!(!reports.is_empty());
+    for p in reports.into_iter().flatten() {
+        assert!(p.local_networks.is_some());
+        assert_eq!(p.processes, None, "nada pedido: no se manda");
+        assert!(serde_json::to_value(&p).unwrap().get("processes").is_none());
+    }
 }

@@ -28,6 +28,9 @@ pub enum ErrorKind {
     Storage,
     /// El servidor todavía ve una sesión activa de este usuario (HTTP 409 en el login).
     SessionActive,
+    /// El servidor dio por vencida la sesión de este equipo («vencimiento de sesión»): hay
+    /// que volver a iniciar sesión a mano. La app no reintenta sola.
+    SessionExpired,
     /// Operación cancelada por el usuario.
     Cancelled,
     /// Funcionalidad todavía no disponible en esta plataforma.
