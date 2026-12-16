@@ -2,7 +2,9 @@
 //! El tiempo de tokio está pausado, así que los timeouts de 30 s corren al instante.
 
 use async_trait::async_trait;
-use netloom_core::api::{ClientSettings, ControlPlane, ControlPlaneFactory, Delta, HeartbeatReply, Session, StatusReport, TunnelStatus};
+use netloom_core::api::{ClientSettings, ControlPlane, ControlPlaneFactory, Delta, HeartbeatReply, MeshCandidates, Session, StatusReport, TunnelStatus};
+use netloom_core::nat::{NatTraversal, RelayHandle, RelayRequest};
+use netloom_core::stun::{NatType, StunReport};
 use netloom_core::mesh::{LinkMode, MeshPlan};
 use netloom_core::profile::AuthMethod;
 use netloom_core::controller::{self, ConnState, ControllerHandle, Deps, Timing};
@@ -35,6 +37,8 @@ struct FakeServer {
     mesh: Mutex<Option<Value>>,
     mesh_reports: Mutex<Vec<(Vec<i64>, Vec<i64>)>>,
     candidates: Mutex<Vec<(u16, Vec<String>)>>,
+    /// Los candidatos completos (con `firewall` y `nat_type`).
+    full_candidates: Mutex<Vec<MeshCandidates>>,
     /// Lo que devuelve `GET /settings` (por defecto, un servidor 2.0 sin versiones).
     settings: Mutex<ClientSettings>,
     /// Vencimiento de sesión: `session_expired` en config y latido.
@@ -113,11 +117,12 @@ impl ControlPlane for FakeServer {
             processes: self.beat_processes.lock().unwrap().clone(),
         })
     }
-    async fn mesh_candidates(&self, _s: &Session, port: u16, eps: &[String]) -> netloom_core::error::Result<()> {
+    async fn mesh_candidates(&self, _s: &Session, c: &MeshCandidates) -> netloom_core::error::Result<()> {
         if self.mesh.lock().unwrap().is_none() {
             return Err(Error::new(ErrorKind::Unsupported, "404"));
         }
-        self.candidates.lock().unwrap().push((port, eps.to_vec()));
+        self.candidates.lock().unwrap().push((c.listen_port, c.local_endpoints.clone()));
+        self.full_candidates.lock().unwrap().push(c.clone());
         Ok(())
     }
     async fn mesh_plan(&self, _s: &Session) -> netloom_core::error::Result<MeshPlan> {
@@ -145,9 +150,35 @@ impl ControlPlaneFactory for Factory {
     }
 }
 
+/// STUN y relay simulados: el relay "abre" un proxy en 127.0.0.1:40000.
+#[derive(Default)]
+struct FakeNat {
+    stun: Mutex<StunReport>,
+    /// Puerto local de cada consulta STUN (`Some`: el de WireGuard, antes del túnel).
+    stun_calls: Mutex<Vec<Option<u16>>>,
+    relays: Mutex<Vec<RelayRequest>>,
+    relay_fails: AtomicBool,
+}
+
+#[async_trait]
+impl NatTraversal for FakeNat {
+    async fn stun(&self, _host: &str, _port: u16, local_port: Option<u16>) -> StunReport {
+        self.stun_calls.lock().unwrap().push(local_port);
+        *self.stun.lock().unwrap()
+    }
+    async fn start_relay(&self, req: RelayRequest, _token: tokio::sync::watch::Receiver<Secret>) -> netloom_core::error::Result<RelayHandle> {
+        if self.relay_fails.load(Ordering::SeqCst) {
+            return Err(Error::new(ErrorKind::Network, "sin relay"));
+        }
+        self.relays.lock().unwrap().push(req);
+        Ok(RelayHandle { local: "127.0.0.1:40000".parse().unwrap(), remote_ips: vec!["203.0.113.1".parse().unwrap()], guard: Box::new(()) })
+    }
+}
+
 struct Harness {
     handle: ControllerHandle,
     server: Arc<FakeServer>,
+    nat: Arc<FakeNat>,
     backend: Arc<MockBackend>,
     secrets: Arc<MemoryStore>,
     store: Arc<Mutex<Store>>,
@@ -181,6 +212,7 @@ fn harness(password: &str) -> Harness {
     let server = Arc::new(FakeServer::default());
     *server.allowed.lock().unwrap() = vec!["100.79.0.0/16".into(), "192.168.70.0/24".into()];
     let backend = Arc::new(MockBackend::default());
+    let nat = Arc::new(FakeNat::default());
     let handle = controller::spawn(Deps {
         store: store.clone(),
         secrets: secrets.clone(),
@@ -190,8 +222,9 @@ fn harness(password: &str) -> Harness {
         timing: Timing::default(),
         posture: tokio::sync::watch::channel(Some(netloom_core::posture::linux_from("6.8.0", "ana-nb", None))).1,
         probe: fake_probe(),
+        nat: nat.clone(),
     });
-    Harness { handle, server, backend, secrets, store, _dir: dir }
+    Harness { handle, server, nat, backend, secrets, store, _dir: dir }
 }
 
 async fn wait_for(h: &ControllerHandle, pred: impl Fn(&ConnState) -> bool, max: Duration) -> ConnState {
@@ -419,7 +452,7 @@ async fn shutdown_tears_down_tunnel() {
 async fn shows_server_version_and_asks_to_update_when_too_old() {
     let h = harness("correcta");
     *h.server.settings.lock().unwrap() =
-        ClientSettings { server_version: Some("9.0.0".into()), min_client_version: Some("9.0.0".into()) };
+        ClientSettings { server_version: Some("9.0.0".into()), min_client_version: Some("9.0.0".into()), ..Default::default() };
     h.handle.connect();
     let s = wait_for(&h.handle, connected, Duration::from_secs(60)).await;
     let ConnState::Connected(info) = s else { unreachable!() };
@@ -432,7 +465,7 @@ async fn shows_server_version_and_asks_to_update_when_too_old() {
 async fn no_update_notice_when_the_client_is_new_enough() {
     let h = harness("correcta");
     *h.server.settings.lock().unwrap() =
-        ClientSettings { server_version: Some("2.1.0".into()), min_client_version: Some("2.0.0".into()) };
+        ClientSettings { server_version: Some("2.1.0".into()), min_client_version: Some("2.0.0".into()), ..Default::default() };
     h.handle.connect();
     let s = wait_for(&h.handle, connected, Duration::from_secs(60)).await;
     let ConnState::Connected(info) = s else { unreachable!() };
@@ -555,4 +588,203 @@ async fn old_server_gets_networks_but_no_processes() {
         assert_eq!(p.processes, None, "nada pedido: no se manda");
         assert!(serde_json::to_value(&p).unwrap().get("processes").is_none());
     }
+}
+
+// ── NAT traversal: STUN, relay TLS y firewall local del mesh ──
+
+fn nat_server(h: &Harness, relay: bool) {
+    *h.server.settings.lock().unwrap() = ClientSettings {
+        stun_port: Some(3478),
+        relay_port: relay.then_some(7773),
+        relay_peer: true,
+        ..Default::default()
+    };
+    *h.server.mesh.lock().unwrap() = Some(json!({"enabled": true, "peers": []}));
+}
+
+fn via_relay(s: &ConnState) -> bool {
+    matches!(s, ConnState::Connected(i) if i.via_relay)
+}
+
+#[tokio::test(start_paused = true)]
+async fn blocked_udp_connects_through_the_relay_and_returns_to_udp() {
+    let h = harness("correcta");
+    nat_server(&h, true);
+    *h.backend.udp_blocked.lock().unwrap() = true;
+    *h.nat.stun.lock().unwrap() = StunReport { nat: NatType::Blocked, mapped: None, reachable: false };
+    h.handle.connect();
+    let s = wait_for(&h.handle, connected, Duration::from_secs(120)).await;
+    let ConnState::Connected(info) = s else { unreachable!() };
+    assert!(info.via_relay, "Conectado por relay");
+    let conf = h.backend.conf().unwrap();
+    assert!(conf.contains("Endpoint = 127.0.0.1:40000\n"), "{conf}");
+    let relays = h.nat.relays.lock().unwrap().clone();
+    assert_eq!(relays.len(), 1);
+    assert_eq!((relays[0].host.as_str(), relays[0].port, relays[0].peer_id), ("vpn.example.com", 7773, Some(7)));
+    // Por el relay no hay UDP: el servidor no ofrece enlaces directos.
+    tokio::time::sleep(Duration::from_secs(12)).await;
+    assert_eq!(h.server.full_candidates.lock().unwrap().last().unwrap().nat_type, NatType::Blocked);
+
+    // La red vuelve a dejar pasar UDP: en la próxima prueba (5 min) vuelve al hub por UDP.
+    *h.backend.udp_blocked.lock().unwrap() = false;
+    *h.nat.stun.lock().unwrap() = StunReport { nat: NatType::Cone, mapped: None, reachable: true };
+    tokio::time::sleep(Duration::from_secs(300)).await;
+    wait_for(&h.handle, |s| connected(s) && !via_relay(s), Duration::from_secs(60)).await;
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    assert!(!via_relay(&h.handle.current()));
+    assert!(h.backend.conf().unwrap().contains("Endpoint = vpn.example.com:51820\n"));
+    assert!(h.nat.stun_calls.lock().unwrap().contains(&None), "la prueba de UDP sale de un puerto efímero");
+    assert_eq!(h.nat.relays.lock().unwrap().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_return_to_udp_goes_back_to_the_relay() {
+    let h = harness("correcta");
+    nat_server(&h, true);
+    *h.backend.udp_blocked.lock().unwrap() = true;
+    h.handle.connect();
+    wait_for(&h.handle, via_relay, Duration::from_secs(120)).await;
+    // STUN contesta pero el puerto de WireGuard sigue bloqueado.
+    *h.nat.stun.lock().unwrap() = StunReport { nat: NatType::Cone, mapped: None, reachable: true };
+    tokio::time::sleep(Duration::from_secs(300)).await;
+    wait_for(&h.handle, |s| connected(s) && !via_relay(s), Duration::from_secs(60)).await;
+    wait_for(&h.handle, via_relay, Duration::from_secs(60)).await;
+    assert!(h.backend.conf().unwrap().contains("Endpoint = 127.0.0.1:40000\n"));
+    // Sigue conectado (no reconectó de cero) y el mismo relay se reusa.
+    assert_eq!(h.nat.relays.lock().unwrap().len(), 1);
+    assert_eq!(h.server.logins.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn without_relay_on_the_server_blocked_udp_fails_as_before() {
+    let h = harness("correcta");
+    nat_server(&h, false);
+    *h.backend.udp_blocked.lock().unwrap() = true;
+    h.handle.connect();
+    let s = wait_for(&h.handle, |s| matches!(s, ConnState::Failed { .. }), Duration::from_secs(120)).await;
+    assert!(matches!(s, ConnState::Failed { kind: ErrorKind::NoHandshake, .. }));
+    assert!(h.nat.relays.lock().unwrap().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn relay_that_cannot_open_keeps_waiting_for_udp() {
+    let h = harness("correcta");
+    nat_server(&h, true);
+    h.nat.relay_fails.store(true, Ordering::SeqCst);
+    // UDP tarda (handshake a los 15 s): el relay falla y la conexión sigue esperando UDP.
+    *h.backend.handshake_after.lock().unwrap() = Some(Duration::from_secs(15));
+    h.handle.connect();
+    let s = wait_for(&h.handle, connected, Duration::from_secs(120)).await;
+    assert!(!via_relay(&s));
+    assert!(h.backend.conf().unwrap().contains("Endpoint = vpn.example.com:51820\n"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn stun_result_goes_in_the_mesh_candidates() {
+    let h = harness("correcta");
+    nat_server(&h, true);
+    let public: std::net::SocketAddr = "203.0.113.7:51821".parse().unwrap();
+    *h.nat.stun.lock().unwrap() = StunReport { nat: NatType::Cone, mapped: Some(public), reachable: true };
+    h.handle.connect();
+    let s = wait_for(&h.handle, |s| matches!(s, ConnState::Connected(i) if i.mesh.server_enabled == Some(true)), Duration::from_secs(60)).await;
+    let ConnState::Connected(info) = s else { unreachable!() };
+    assert_eq!(info.mesh.nat_type, Some(NatType::Cone));
+    assert!(info.mesh.firewall);
+    // Antes del túnel, desde el puerto de WireGuard.
+    assert_eq!(h.nat.stun_calls.lock().unwrap()[0], Some(51821));
+    let c = h.server.full_candidates.lock().unwrap()[0].clone();
+    assert_eq!(c.local_endpoints, vec!["192.168.70.20:51821".to_string(), "203.0.113.7:51821".to_string()]);
+    assert_eq!(c.nat_type, NatType::Cone);
+    assert!(c.firewall);
+    // Cada 5 min se mide de nuevo (desde un puerto efímero) y se informa el cambio.
+    *h.nat.stun.lock().unwrap() = StunReport { nat: NatType::Symmetric, mapped: None, reachable: true };
+    tokio::time::sleep(Duration::from_secs(310)).await;
+    let c = h.server.full_candidates.lock().unwrap().last().unwrap().clone();
+    assert_eq!(c.nat_type, NatType::Symmetric);
+    assert_eq!(c.local_endpoints, vec!["192.168.70.20:51821".to_string()], "sin NAT cono el srflx no sirve");
+    assert_eq!(h.nat.stun_calls.lock().unwrap()[1], None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn stun_port_filtered_but_udp_tunnel_up_is_not_reported_blocked() {
+    let h = harness("correcta");
+    nat_server(&h, true);
+    *h.nat.stun.lock().unwrap() = StunReport { nat: NatType::Blocked, mapped: None, reachable: false };
+    h.handle.connect();
+    let s = wait_for(&h.handle, connected, Duration::from_secs(60)).await;
+    assert!(!via_relay(&s));
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    // El túnel anda por UDP: decir «blocked» dejaría al equipo sin ningún enlace directo.
+    assert_eq!(h.server.full_candidates.lock().unwrap()[0].nat_type, NatType::Unknown);
+}
+
+#[tokio::test(start_paused = true)]
+async fn old_server_without_stun_keeps_todays_candidates() {
+    let h = harness("correcta");
+    *h.server.mesh.lock().unwrap() = Some(json!({"enabled": true, "peers": []}));
+    h.handle.connect();
+    wait_for(&h.handle, connected, Duration::from_secs(60)).await;
+    tokio::time::sleep(Duration::from_secs(25)).await;
+    assert!(h.nat.stun_calls.lock().unwrap().is_empty());
+    assert!(h.nat.relays.lock().unwrap().is_empty());
+    let c = h.server.full_candidates.lock().unwrap()[0].clone();
+    assert_eq!(c.nat_type, NatType::Unknown);
+    assert_eq!(c.local_endpoints, vec!["192.168.70.20:51821".to_string()]);
+}
+
+fn restricted_plan(h: &Harness) {
+    *h.server.mesh.lock().unwrap() = Some(json!({"enabled": true, "peers": [
+        {"peer_id": 11, "name": "ana", "public_key": MESH_A, "tunnel_ip": "100.79.0.11", "endpoints": ["190.2.10.4:51821"],
+         "inbound": {"all": true, "rules": []}},
+        {"peer_id": 12, "name": "bruno", "public_key": MESH_B, "tunnel_ip": "100.79.0.12", "endpoints": ["181.30.5.9:40112"],
+         "inbound": {"all": false, "rules": [{"protocol": "tcp", "port_start": 22, "port_end": 22}]}}
+    ]}));
+}
+
+#[tokio::test(start_paused = true)]
+async fn restricted_peers_go_direct_with_the_local_firewall() {
+    use netloom_core::firewall::{Access, PortRange, Proto};
+    let h = harness("correcta");
+    restricted_plan(&h);
+    h.backend.mesh_reachable.lock().unwrap().extend([MESH_A.to_string(), MESH_B.to_string()]);
+    h.handle.connect();
+    wait_for(
+        &h.handle,
+        |s| matches!(s, ConnState::Connected(i) if i.mesh.links.iter().filter(|l| l.mode == LinkMode::Direct).count() == 2),
+        Duration::from_secs(60),
+    )
+    .await;
+    assert!(h.server.full_candidates.lock().unwrap().iter().all(|c| c.firewall));
+    let rules = h.backend.inbound().unwrap();
+    assert_eq!(rules.len(), 2);
+    assert_eq!(rules[0].access, Access::All);
+    assert_eq!(rules[1].access, Access::Ports(vec![PortRange { protocol: Proto::Tcp, port_start: 22, port_end: 22 }]));
+    // Las reglas se aplican una vez (y la prueba inicial), no en cada latido.
+    let calls = *h.backend.inbound_calls.lock().unwrap();
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    assert_eq!(*h.backend.inbound_calls.lock().unwrap(), calls);
+    // Al desconectar, las reglas se van con el túnel.
+    h.handle.disconnect();
+    wait_for(&h.handle, |s| matches!(s, ConnState::Disconnected), Duration::from_secs(30)).await;
+    assert!(h.backend.inbound().is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn without_local_firewall_restricted_peers_stay_on_the_hub() {
+    let h = harness("correcta");
+    restricted_plan(&h);
+    *h.backend.fail_inbound.lock().unwrap() = true;
+    h.backend.mesh_reachable.lock().unwrap().extend([MESH_A.to_string(), MESH_B.to_string()]);
+    h.handle.connect();
+    let s = wait_for(
+        &h.handle,
+        |s| matches!(s, ConnState::Connected(i) if i.mesh.links.iter().any(|l| l.mode == LinkMode::Direct)),
+        Duration::from_secs(60),
+    )
+    .await;
+    let ConnState::Connected(info) = s else { unreachable!() };
+    assert!(!info.mesh.firewall);
+    assert_eq!(info.mesh.links.iter().map(|l| l.peer_id).collect::<Vec<_>>(), vec![11]);
+    assert!(!h.backend.mesh_peers().contains_key(MESH_B), "nunca se arma un enlace sin su filtro");
+    assert!(h.server.full_candidates.lock().unwrap().iter().all(|c| !c.firewall));
 }

@@ -327,6 +327,12 @@ fn init_core(
 /// Arranca el actor y lo deja como estado de la app.
 fn start(app: &tauri::App, core: Core, demo: bool) -> tauri::Result<()> {
     let Core { paths, store, secrets, api, backend, .. } = core;
+    // STUN y relay TLS del hub; en el demo (servidor simulado) y en Android, ninguno.
+    let nat: Arc<dyn netloom_core::nat::NatTraversal> = if demo || cfg!(target_os = "android") {
+        Arc::new(netloom_core::nat::NoNat)
+    } else {
+        Arc::new(netloom_core::nat::SystemNat::default())
+    };
     // El actor vive en el runtime de Tauri.
     let ctl = tauri::async_runtime::block_on(async {
         controller::spawn(Deps {
@@ -338,6 +344,7 @@ fn start(app: &tauri::App, core: Core, demo: bool) -> tauri::Result<()> {
             timing: Timing::default(),
             posture: netloom_core::posture::spawn_collector(),
             probe: netloom_core::posture::Probe::system(),
+            nat,
         })
     });
     let auto = store.lock().unwrap().settings().auto_connect;

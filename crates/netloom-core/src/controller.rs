@@ -18,9 +18,13 @@
 //! entrar solo con la contraseña guardada: el servidor pide que la persona inicie sesión de
 //! nuevo, así que la app espera a que la escriba (y no entra en un bucle de logins).
 
-use crate::api::{ConfigFlags, ControlPlane, ControlPlaneFactory, HeartbeatReply, Session, StatusReport, TunnelStatus, SESSION_EXPIRED_MESSAGE};
+use crate::api::{ClientSettings, ConfigFlags, ControlPlane, ControlPlaneFactory, HeartbeatReply, MeshCandidates, Session, StatusReport, TunnelStatus, SESSION_EXPIRED_MESSAGE};
 use crate::error::{Error, ErrorKind, Result};
-use crate::mesh::{local_candidates, Mesh, MeshLinkView};
+use crate::firewall::InboundRule;
+use crate::mesh::{local_candidates, with_srflx, Mesh, MeshAction, MeshLinkView};
+use crate::nat::{api_host, NatTraversal, RelayHandle, RelayRequest};
+use crate::relay::{HubPath, PathAction, PathMode, PathTiming};
+use crate::stun::NatType;
 use crate::profile::Profile;
 use crate::routing::plan_routes;
 use crate::secret::Secret;
@@ -78,6 +82,8 @@ pub struct ConnectedInfo {
     /// Cuándo vence la sesión de este equipo en el servidor (`None`: no vence o el servidor no
     /// lo informa). La interfaz avisa cuando falta menos de un día.
     pub session_expires_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// El túnel con el hub va por el relay TLS (la red bloquea UDP): «Conectado por relay».
+    pub via_relay: bool,
 }
 
 /// Estado del mesh para la UI.
@@ -89,6 +95,10 @@ pub struct MeshInfo {
     pub disabled_locally: bool,
     pub listen_port: Option<u16>,
     pub links: Vec<MeshLinkView>,
+    /// Tipo de NAT de este equipo según STUN (`None`: el servidor no tiene STUN o no se midió).
+    pub nat_type: Option<NatType>,
+    /// Las reglas `inbound` se aplican con el firewall local.
+    pub firewall: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -145,6 +155,12 @@ pub struct Timing {
     pub heartbeat_every: Duration,
     /// Espera antes de reintentar un login rechazado con 409 (sesión activa).
     pub session_busy_wait: Duration,
+    /// Sin handshake por UDP en este tiempo, se prueba el relay TLS (si el servidor lo tiene).
+    pub relay_after: Duration,
+    /// Con el relay en uso, cada cuánto se vuelve a probar UDP (se duplica con cada fallo, hasta 1 h).
+    pub relay_probe_every: Duration,
+    /// Cada cuánto se repite STUN (también cuando cambian las IPs del equipo).
+    pub nat_every: Duration,
 }
 
 impl Default for Timing {
@@ -157,6 +173,9 @@ impl Default for Timing {
             backoff_max: Duration::from_secs(60),
             heartbeat_every: Duration::from_secs(10),
             session_busy_wait: Duration::from_secs(15),
+            relay_after: Duration::from_secs(10),
+            relay_probe_every: Duration::from_secs(300),
+            nat_every: Duration::from_secs(300),
         }
     }
 }
@@ -175,6 +194,8 @@ pub struct Deps {
     pub posture: watch::Receiver<Option<crate::posture::Posture>>,
     /// Interfaces y procesos del equipo, leídos en cada latido (`local_networks`, `processes`).
     pub probe: crate::posture::Probe,
+    /// STUN y relay TLS ([`crate::nat::SystemNat`]; [`crate::nat::NoNat`] para no usarlos).
+    pub nat: Arc<dyn NatTraversal>,
 }
 
 /// Lo que la UI usa para hablar con el actor.
@@ -220,7 +241,7 @@ fn rates(elapsed: Duration, rx0: u64, tx0: u64, now: &TunnelStats) -> (u64, u64)
 pub fn spawn(deps: Deps) -> ControllerHandle {
     let (tx, rx) = mpsc::channel(16);
     let (state_tx, state_rx) = watch::channel(ConnState::Disconnected);
-    let actor = Actor { deps, rx, state: state_tx, session: None, active: None, pending_shutdown: None, last_error: None };
+    let actor = Actor { deps, rx, state: state_tx, session: None, active: None, pending_shutdown: None, last_error: None, epoch: Instant::now() };
     tokio::spawn(actor.run());
     ControllerHandle { tx, state: state_rx }
 }
@@ -241,6 +262,62 @@ struct Active {
     tunnel_ips: Vec<IpAddr>,
     /// Procesos que pide el servidor (`posture.processes`), el último pedido recibido.
     wanted_processes: Option<Vec<String>>,
+    /// Config del túnel con el endpoint real del hub (la del relay se arma a partir de esta).
+    base_cfg: TunnelConfig,
+    /// STUN y relay que ofrece el servidor (`GET /settings`).
+    settings: ClientSettings,
+    /// Camino al hub: UDP o relay.
+    path: HubPath,
+    relay: Option<RelayHandle>,
+    /// Access token vigente para el saludo del relay.
+    token: watch::Sender<Secret>,
+    nat: NatState,
+    /// `None`: todavía no se probó el firewall local; `Some(false)`: no se puede (no se dice que filtra).
+    firewall: Option<bool>,
+    /// Reglas `inbound` aplicadas (se reaplican solo si cambian).
+    inbound_applied: Option<Vec<InboundRule>>,
+}
+
+/// Lo último que dio STUN.
+#[derive(Debug, Clone, Default)]
+struct NatState {
+    nat_type: Option<NatType>,
+    /// Dirección pública del puerto de WireGuard (medida antes de levantar el túnel).
+    srflx: Option<std::net::SocketAddr>,
+    checked_at: Option<Instant>,
+    /// IPs del equipo cuando se midió: si cambian, la red cambió y se mide de nuevo.
+    ips: Vec<IpAddr>,
+}
+
+/// Config del túnel con el hub detrás del relay: el endpoint es el proxy local y las IPs del
+/// relay salen de los AllowedIPs (si no, con túnel completo, la conexión TLS entraría al mismo
+/// túnel que transporta).
+pub fn relay_config(base: &TunnelConfig, local: std::net::SocketAddr, remote_ips: &[IpAddr]) -> TunnelConfig {
+    let mut c = base.clone();
+    c.endpoint = crate::wgconf::Endpoint { host: local.ip().to_string(), port: local.port() };
+    for ip in remote_ips {
+        let rest = crate::routing::subtract(&c.allowed_ips, &ipnet::IpNet::from(*ip));
+        if !rest.is_empty() {
+            c.allowed_ips = rest;
+        }
+    }
+    c
+}
+
+/// El túnel tiene handshake por UDP: aunque STUN no contestó (su puerto puede estar filtrado),
+/// UDP anda. No se dice `blocked`, que haría que el servidor no ofrezca ningún enlace directo.
+fn udp_works(n: NatType) -> NatType {
+    if n == NatType::Blocked {
+        NatType::Unknown
+    } else {
+        n
+    }
+}
+
+fn sorted_ips(mut ips: Vec<IpAddr>) -> Vec<IpAddr> {
+    ips.sort();
+    ips.dedup();
+    ips
 }
 
 enum Interrupt {
@@ -267,6 +344,8 @@ struct Actor {
     active: Option<Active>,
     pending_shutdown: Option<oneshot::Sender<()>>,
     last_error: Option<(Error, Option<String>)>,
+    /// Reloj monótono del actor (segundos para [`HubPath`]).
+    epoch: Instant,
 }
 
 impl Actor {
@@ -397,39 +476,86 @@ impl Actor {
         if let Some(at) = info.session_expires_at {
             info!("[auth] la sesión del equipo vence el {}", at.format("%Y-%m-%d %H:%M UTC"));
         }
-        // Versión del servidor: no bloquea la conexión si no contesta.
+        // Versión del servidor, STUN y relay: no bloquea la conexión si no contesta.
+        let mut settings = ClientSettings::default();
         if let Ok(Ok(st)) = tokio::time::timeout(Duration::from_secs(5), api.client_settings()).await {
             apply_versions(&mut info, &st);
+            settings = st;
         }
         let pk = Some(cfg.client_public_key());
         info!("[connect] clave pública del equipo: {}", pk.as_deref().unwrap_or(""));
+
+        // STUN antes de levantar el túnel: el puerto de WireGuard todavía está libre, así que
+        // sale también su dirección pública (después lo tiene el túnel).
+        let mut nat = NatState::default();
+        if let (true, Some(port), Some(host)) = (profile.mesh, settings.stun_port, api_host(&profile.base_url)) {
+            let traversal = self.deps.nat.clone();
+            let r = self.guarded(traversal.stun(&host, port, cfg.listen_port)).await.map_err(FlowError::Interrupted)?;
+            info!("[nat] tipo de NAT: {}{}", r.nat.as_str(), r.mapped.map(|a| format!(", dirección pública {a}")).unwrap_or_default());
+            nat = NatState {
+                nat_type: Some(r.nat),
+                srflx: r.mapped,
+                checked_at: Some(Instant::now()),
+                ips: sorted_ips((self.deps.local_ips)()),
+            };
+        }
 
         self.set(step(ConnectStep::StartingTunnel));
         let backend = self.deps.backend.clone();
         self.guarded(backend.up(&cfg)).await.map_err(FlowError::Interrupted)??;
 
         self.set(step(ConnectStep::WaitingHandshake));
-        let deadline = Instant::now() + self.deps.timing.handshake_timeout;
+        let current = self.session.as_ref().map(|(_, s)| s.clone()).unwrap_or_else(|| session.clone());
+        let (token, token_rx) = watch::channel(current.access_token.clone());
+        let mut relay_ok = Self::relay_request(&profile, &settings, &current).is_some();
+        let mut path = HubPath::new(self.now_secs(), self.path_timing());
+        let mut relay: Option<RelayHandle> = None;
+        let mut deadline = Instant::now() + self.deps.timing.handshake_timeout;
         let stats = loop {
             let s = self.guarded(backend.stats()).await.map_err(FlowError::Interrupted)??;
             if let Some(s) = s.filter(|s| s.last_handshake_secs.is_some()) {
                 break s;
             }
+            // Sin handshake por UDP: la red puede estar bloqueándolo. Se prueba el relay TLS.
+            if relay_ok && relay.is_none() && path.step(self.now_secs(), false, None, true) == Some(PathAction::UseRelay) {
+                let req = Self::relay_request(&profile, &settings, &current).expect("relay_ok");
+                info!("[relay] sin handshake por UDP en {} s: se prueba el relay TLS ({}:{})", self.deps.timing.relay_after.as_secs(), req.host, req.port);
+                let traversal = self.deps.nat.clone();
+                match self.guarded(traversal.start_relay(req, token_rx.clone())).await.map_err(FlowError::Interrupted)? {
+                    Ok(h) => {
+                        let rcfg = relay_config(&cfg, h.local, &h.remote_ips);
+                        self.guarded(backend.up(&rcfg)).await.map_err(FlowError::Interrupted)??;
+                        relay = Some(h);
+                        deadline = Instant::now() + self.deps.timing.handshake_timeout;
+                    }
+                    Err(e) => {
+                        warn!("[relay] no se pudo abrir: {e}");
+                        relay_ok = false;
+                    }
+                }
+            }
             if Instant::now() >= deadline {
-                return Err(FlowError::Failed(
-                    Error::new(
-                        ErrorKind::NoHandshake,
-                        "El túnel se levantó pero el servidor no respondió. Verificá que la clave pública del equipo esté dada de alta y que el puerto UDP esté abierto.",
-                    ),
-                    pk,
-                ));
+                let msg = if relay.is_some() {
+                    "El servidor no respondió ni por UDP ni por el relay TLS. Verificá que la clave pública del equipo esté dada de alta."
+                } else {
+                    "El túnel se levantó pero el servidor no respondió. Verificá que la clave pública del equipo esté dada de alta y que el puerto UDP esté abierto."
+                };
+                return Err(FlowError::Failed(Error::new(ErrorKind::NoHandshake, msg), pk));
             }
             self.guarded(sleep(Duration::from_secs(1))).await.map_err(FlowError::Interrupted)?;
         };
+        if relay.is_some() {
+            info!("[relay] conectado por el relay TLS: la red bloquea UDP");
+            info.via_relay = true;
+        } else {
+            path = HubPath::new(self.now_secs(), self.path_timing());
+            nat.nat_type = nat.nat_type.map(udp_works);
+        }
 
         // Configuración aplicada (túnel + rutas + handshake): recién ahora se confirma.
         let _ = self.deps.store.lock().unwrap().set_revision(profile.id, info.revision);
         info.stats = Some(stats);
+        info.mesh.nat_type = nat.nat_type;
         info!("[connect] conectado: {} rutas, endpoint {}", info.routes.len(), info.endpoint);
         self.set(ConnState::Connected(Box::new(info.clone())));
         let last_sample = Some((Instant::now(), stats.rx_bytes, stats.tx_bytes));
@@ -446,6 +572,14 @@ impl Actor {
             vpn_nets,
             tunnel_ips: cfg.addresses.iter().map(|n| n.addr()).collect(),
             wanted_processes: flags.processes,
+            base_cfg: cfg,
+            settings,
+            path,
+            relay,
+            token,
+            nat,
+            firewall: None,
+            inbound_applied: None,
         });
         // Primer latido (confirma la revisión aplicada) y primera vuelta del mesh, ya.
         self.on_heartbeat().await;
@@ -562,10 +696,13 @@ impl Actor {
                 disabled_locally: !profile.mesh,
                 listen_port: cfg.listen_port,
                 links: Vec::new(),
+                nat_type: None,
+                firewall: false,
             },
             server_version: None,
             update_required: None,
             session_expires_at: None,
+            via_relay: false,
         };
         Ok((cfg, info))
     }
@@ -729,7 +866,12 @@ impl Actor {
             return;
         }
         info!("[sync] aplicando nueva configuración");
-        if let Err(e) = self.deps.backend.up(&cfg).await {
+        // Con el relay en uso, la config nueva también va por el relay.
+        let applied = match self.active.as_ref().filter(|a| a.path.via_relay()).and_then(|a| a.relay.as_ref()) {
+            Some(h) => relay_config(&cfg, h.local, &h.remote_ips),
+            None => cfg.clone(),
+        };
+        if let Err(e) = self.deps.backend.up(&applied).await {
             warn!("[sync] no se pudo aplicar: {e}");
             self.reconnect("No se pudo aplicar la nueva configuración.".into()).await;
             return;
@@ -742,8 +884,13 @@ impl Actor {
             a.conf_text = cfg.to_conf();
             // La interfaz se recreó sin los peers directos: el mesh arranca de cero.
             a.mesh.forget();
+            a.inbound_applied = None;
             a.vpn_nets = cfg.allowed_ips.iter().chain(cfg.addresses.iter()).copied().collect();
             a.tunnel_ips = cfg.addresses.iter().map(|n| n.addr()).collect();
+            info.via_relay = a.info.via_relay;
+            info.mesh.nat_type = a.info.mesh.nat_type;
+            info.mesh.firewall = a.info.mesh.firewall;
+            a.base_cfg = cfg;
             a.info = info;
             self.state.send_replace(ConnState::Connected(Box::new(a.info.clone())));
         }
@@ -807,10 +954,148 @@ impl Actor {
             }
             a.wanted_processes = Some(list);
         }
+        if let Some(a) = self.active.as_ref() {
+            if a.token.borrow().expose() != session.access_token.expose() {
+                a.token.send_replace(session.access_token.clone());
+            }
+        }
+        if !self.hub_path_round(&profile, &session).await {
+            return;
+        }
         if !profile.mesh || self.active.as_ref().map_or(true, |a| self.mesh_unsupported(a)) {
             return;
         }
         self.mesh_round(&api, &session, &profile).await;
+    }
+
+    fn now_secs(&self) -> u64 {
+        self.epoch.elapsed().as_secs()
+    }
+
+    fn path_timing(&self) -> PathTiming {
+        let t = &self.deps.timing;
+        PathTiming { relay_after: t.relay_after.as_secs(), probe_every: t.relay_probe_every.as_secs(), probe_max: 3600 }
+    }
+
+    /// Relay del hub, si el servidor lo ofrece y el nodo va por HTTPS (el relay es TLS).
+    fn relay_request(profile: &Profile, settings: &ClientSettings, session: &Session) -> Option<RelayRequest> {
+        let port = settings.relay_port?;
+        if profile.is_plain_http() {
+            return None;
+        }
+        let peer_id = if settings.relay_peer { session.peer_id.as_deref().and_then(|p| p.parse().ok()) } else { None };
+        Some(RelayRequest { host: api_host(&profile.base_url)?, port, tls: profile.tls.clone(), peer_id })
+    }
+
+    /// Con el relay en uso: cada tanto se prueba si UDP volvió. Devuelve `false` si el túnel
+    /// se cayó (reconexión en curso).
+    async fn hub_path_round(&mut self, profile: &Profile, session: &Session) -> bool {
+        let Some(a) = self.active.as_ref() else { return false };
+        if a.path.mode() == PathMode::Udp {
+            return true;
+        }
+        let now = self.now_secs();
+        let stale = self.deps.timing.stale_handshake.as_secs();
+        let stats = self.deps.backend.stats().await.ok().flatten();
+        let handshake = stats.and_then(|s| s.last_handshake_secs).is_some_and(|h| h < stale);
+        // Relay sin handshake: lo resuelve el watchdog (reconecta), no se alterna sin fin.
+        if a.path.mode() == PathMode::Relay && !handshake {
+            return true;
+        }
+        let udp_ok = if a.path.probe_due(now) {
+            match (a.settings.stun_port, api_host(&profile.base_url)) {
+                (Some(port), Some(host)) => {
+                    let r = self.deps.nat.stun(&host, port, None).await;
+                    info!("[relay] prueba de UDP con el hub: {}", if r.reachable { "contesta" } else { "sigue bloqueado" });
+                    Some(r.reachable)
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let relay_ok = Self::relay_request(profile, &a.settings, session).is_some();
+        let Some(a) = self.active.as_mut() else { return false };
+        let action = a.path.step(now, handshake, udp_ok, relay_ok);
+        let cfg = match action {
+            Some(PathAction::UseUdp) => {
+                info!("[relay] se prueba volver a UDP");
+                a.base_cfg.clone()
+            }
+            Some(PathAction::UseRelay) => match a.relay.as_ref() {
+                Some(h) => {
+                    info!("[relay] UDP no anda: vuelve al relay");
+                    relay_config(&a.base_cfg, h.local, &h.remote_ips)
+                }
+                None => return true,
+            },
+            None => {
+                if a.path.mode() == PathMode::Udp && a.relay.take().is_some() {
+                    info!("[relay] UDP volvió: se cierra el relay");
+                    a.info.via_relay = false;
+                    self.state.send_replace(ConnState::Connected(Box::new(a.info.clone())));
+                }
+                return true;
+            }
+        };
+        a.info.via_relay = action == Some(PathAction::UseRelay);
+        self.reapply(cfg).await
+    }
+
+    /// Vuelve a levantar el túnel con otro camino al hub. `false` si falló: el túnel quedó
+    /// abajo y el watchdog reconecta en el próximo segundo (acá no, para no anidar conexiones).
+    async fn reapply(&mut self, cfg: TunnelConfig) -> bool {
+        if let Err(e) = self.deps.backend.up(&cfg).await {
+            warn!("[relay] no se pudo cambiar el camino al hub: {e}");
+            let _ = self.deps.backend.down().await;
+            if let Some(a) = self.active.as_mut() {
+                a.grace_until = Instant::now();
+            }
+            return false;
+        }
+        if let Some(a) = self.active.as_mut() {
+            a.grace_until = Instant::now() + self.deps.timing.handshake_timeout;
+            a.last_sample = None;
+            a.mesh.forget();
+            a.inbound_applied = None;
+            a.info.mesh.links.clear();
+            self.state.send_replace(ConnState::Connected(Box::new(a.info.clone())));
+        }
+        true
+    }
+
+    /// STUN de nuevo cada `nat_every` o si cambiaron las IPs del equipo. Con el túnel arriba,
+    /// desde un puerto efímero (el de WireGuard lo tiene el túnel): da el tipo de NAT, no la
+    /// dirección del puerto de WireGuard.
+    async fn refresh_nat(&mut self, profile: &Profile) {
+        let Some(a) = self.active.as_ref() else { return };
+        let (Some(port), Some(host)) = (a.settings.stun_port, api_host(&profile.base_url)) else { return };
+        let ips = sorted_ips((self.deps.local_ips)());
+        let moved = ips != a.nat.ips;
+        let due = moved || a.nat.checked_at.map_or(true, |t| t.elapsed() >= self.deps.timing.nat_every);
+        if !due || a.path.mode() != PathMode::Udp {
+            return;
+        }
+        // Con túnel completo el STUN saldría por el propio túnel: no se puede medir.
+        let measured = if profile.routing.full_tunnel {
+            moved.then_some(NatType::Unknown)
+        } else {
+            Some(udp_works(self.deps.nat.stun(&host, port, None).await.nat))
+        };
+        let Some(a) = self.active.as_mut() else { return };
+        if moved {
+            a.nat.srflx = None; // era de la red anterior
+            info!("[nat] cambió la red del equipo");
+        }
+        if let Some(n) = measured {
+            if a.nat.nat_type != Some(n) {
+                info!("[nat] tipo de NAT: {}", n.as_str());
+            }
+            a.nat.nat_type = Some(n);
+            a.info.mesh.nat_type = Some(n);
+        }
+        a.nat.checked_at = Some(Instant::now());
+        a.nat.ips = ips;
     }
 
     /// Postura para el latido: la última leída ([`crate::posture::spawn_collector`]) más las redes
@@ -852,12 +1137,33 @@ impl Actor {
     }
 
     async fn mesh_round(&mut self, api: &Arc<dyn ControlPlane>, session: &Session, profile: &Profile) {
-        let (port, vpn_nets) = match self.active.as_ref() {
-            Some(a) => (a.info.mesh.listen_port.unwrap_or(profile.mesh_listen_port), a.vpn_nets.clone()),
-            None => return,
+        self.refresh_nat(profile).await;
+        // Firewall local: se prueba una vez por conexión (tabla vacía). Si no se puede, el
+        // equipo no dice que filtra y el servidor solo ofrece pares con acceso total.
+        if self.active.as_ref().is_some_and(|a| a.firewall.is_none()) {
+            let r = self.deps.backend.apply_inbound(&[]).await;
+            match &r {
+                Ok(()) => info!("[firewall] las reglas del mesh se aplican en el equipo"),
+                Err(e) => info!("[firewall] sin firewall local para el mesh ({e}): solo enlaces con acceso total"),
+            }
+            if let Some(a) = self.active.as_mut() {
+                a.firewall = Some(r.is_ok());
+                a.inbound_applied = r.is_ok().then(Vec::new);
+                a.info.mesh.firewall = r.is_ok();
+            }
+        }
+        let Some(a) = self.active.as_ref() else { return };
+        let port = a.info.mesh.listen_port.unwrap_or(profile.mesh_listen_port);
+        let host = local_candidates(&(self.deps.local_ips)(), &a.vpn_nets, port);
+        let cone = a.nat.nat_type == Some(NatType::Cone);
+        let candidates = MeshCandidates {
+            listen_port: port,
+            local_endpoints: with_srflx(host, a.nat.srflx.filter(|_| cone)),
+            firewall: a.firewall == Some(true),
+            // Por el relay no hay UDP: ningún enlace directo puede andar.
+            nat_type: if a.path.mode() != PathMode::Udp { NatType::Blocked } else { a.nat.nat_type.unwrap_or_default() },
         };
-        let candidates = local_candidates(&(self.deps.local_ips)(), &vpn_nets, port);
-        let plan = match api.mesh_candidates(session, port, &candidates).await {
+        let plan = match api.mesh_candidates(session, &candidates).await {
             Ok(()) => api.mesh_plan(session).await,
             Err(e) => Err(e),
         };
@@ -900,8 +1206,17 @@ impl Actor {
         let Some(a) = self.active.as_mut() else { return };
         let was_enabled = a.info.mesh.server_enabled;
         a.info.mesh.server_enabled = Some(plan.enabled);
+        let mut peers = if plan.enabled { plan.peers } else { Vec::new() };
+        if a.firewall != Some(true) {
+            // Sin firewall local no se puede limitar lo que entra por un enlace directo.
+            let before = peers.len();
+            peers.retain(|p| p.inbound.is_all());
+            if peers.len() < before {
+                info!("[mesh] {} pares con acceso parcial siguen por el hub (sin firewall local)", before - peers.len());
+            }
+        }
         let (actions, direct, relayed, events) = if plan.enabled {
-            let r = a.mesh.reconcile(&plan.peers, &handshakes, crate::tunnel::now_unix());
+            let r = a.mesh.reconcile(&peers, &handshakes, crate::tunnel::now_unix());
             (r.actions, r.direct, r.relayed, r.events)
         } else {
             if was_enabled == Some(true) {
@@ -912,12 +1227,27 @@ impl Actor {
         for ev in &events {
             info!("[mesh] {ev}");
         }
+        // Primero se quitan los enlaces, después se cambian las reglas y recién ahí se arman los
+        // nuevos: un enlace directo nunca existe sin su filtro.
+        let (removes, rest): (Vec<MeshAction>, Vec<MeshAction>) = actions.into_iter().partition(|a| matches!(a, MeshAction::Remove { .. }));
         let mut failed = false;
-        for act in &actions {
+        for act in &removes {
             if let Err(e) = self.deps.backend.apply_mesh(act).await {
                 warn!("[mesh] no se pudo aplicar {act:?}: {e}");
                 failed = true;
                 break;
+            }
+        }
+        if !failed && !self.apply_inbound_rules(&peers).await {
+            failed = true;
+        }
+        if !failed {
+            for act in &rest {
+                if let Err(e) = self.deps.backend.apply_mesh(act).await {
+                    warn!("[mesh] no se pudo aplicar {act:?}: {e}");
+                    failed = true;
+                    break;
+                }
             }
         }
         let Some(a) = self.active.as_mut() else { return };
@@ -932,6 +1262,37 @@ impl Actor {
         if plan.enabled {
             if let Err(e) = api.mesh_status(session, &direct, &relayed).await {
                 warn!("[mesh] estado: {e}");
+            }
+        }
+    }
+
+    /// Aplica las reglas `inbound` de los pares si cambiaron. `false` si falló: entonces el
+    /// equipo deja de decir que filtra y se quitan los enlaces (el próximo latido los rearma
+    /// solo con pares de acceso total).
+    async fn apply_inbound_rules(&mut self, peers: &[crate::mesh::MeshPeer]) -> bool {
+        let Some(a) = self.active.as_ref() else { return true };
+        if a.firewall != Some(true) {
+            return true;
+        }
+        let rules = crate::firewall::normalize(peers.iter().map(|p| InboundRule { tunnel_ip: p.tunnel_ip, access: p.inbound.clone() }).collect());
+        if a.inbound_applied.as_ref() == Some(&rules) {
+            return true;
+        }
+        match self.deps.backend.apply_inbound(&rules).await {
+            Ok(()) => {
+                if let Some(a) = self.active.as_mut() {
+                    a.inbound_applied = Some(rules);
+                }
+                true
+            }
+            Err(e) => {
+                warn!("[firewall] no se pudieron aplicar las reglas del mesh: {e}");
+                if let Some(a) = self.active.as_mut() {
+                    a.firewall = Some(false);
+                    a.inbound_applied = None;
+                    a.info.mesh.firewall = false;
+                }
+                false
             }
         }
     }

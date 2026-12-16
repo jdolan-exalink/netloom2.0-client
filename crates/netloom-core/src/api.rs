@@ -135,12 +135,48 @@ impl StatusReport {
 pub struct ClientSettings {
     pub server_version: Option<String>,
     pub min_client_version: Option<String>,
+    /// Puerto STUN del hub (UDP, y el siguiente). `None`: sin STUN o servidor anterior a 2.1.
+    pub stun_port: Option<u16>,
+    /// Puerto del relay TLS. `None`: sin relay (o sin TLS en el servidor).
+    pub relay_port: Option<u16>,
+    /// El relay acepta el `peer_id` en el saludo.
+    pub relay_peer: bool,
 }
 
 impl ClientSettings {
     pub fn from_json(v: &Value) -> Self {
         let s = |k: &str| v.get(k).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
-        Self { server_version: s("server_version"), min_client_version: s("min_client_version") }
+        let port = |k: &str| v.get(k).and_then(Value::as_u64).and_then(|p| u16::try_from(p).ok()).filter(|p| *p > 0);
+        Self {
+            server_version: s("server_version"),
+            min_client_version: s("min_client_version"),
+            stun_port: port("stun_port").filter(|p| *p < u16::MAX),
+            relay_port: port("relay_port"),
+            relay_peer: v.get("relay_peer").and_then(Value::as_bool).unwrap_or(false),
+        }
+    }
+}
+
+/// Cuerpo de `POST /mesh/candidates`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MeshCandidates {
+    pub listen_port: u16,
+    /// `ip:puerto`: las IPs de las placas de red y, si se conoce, la dirección pública (STUN).
+    pub local_endpoints: Vec<String>,
+    /// Este equipo aplica `inbound` con un firewall local.
+    pub firewall: bool,
+    pub nat_type: crate::stun::NatType,
+}
+
+impl MeshCandidates {
+    pub fn body(&self, peer: Value) -> Value {
+        json!({
+            "peer_id": peer,
+            "listen_port": self.listen_port,
+            "local_endpoints": self.local_endpoints,
+            "firewall": self.firewall,
+            "nat_type": self.nat_type.as_str(),
+        })
     }
 }
 
@@ -159,7 +195,7 @@ pub trait ControlPlane: Send + Sync {
     }
 
     // ── Mesh (NetLoom 2.0). Un servidor 1.x responde 404: se toma como "sin mesh". ──
-    async fn mesh_candidates(&self, _s: &Session, _listen_port: u16, _endpoints: &[String]) -> Result<()> {
+    async fn mesh_candidates(&self, _s: &Session, _candidates: &MeshCandidates) -> Result<()> {
         Err(Error::new(ErrorKind::Unsupported, "El servidor no tiene mesh."))
     }
     async fn mesh_plan(&self, _s: &Session) -> Result<MeshPlan> {
@@ -433,9 +469,10 @@ impl ControlPlane for HttpControlPlane {
         Ok(HeartbeatReply::from_json(&v))
     }
 
-    async fn mesh_candidates(&self, s: &Session, listen_port: u16, endpoints: &[String]) -> Result<()> {
+    async fn mesh_candidates(&self, s: &Session, c: &MeshCandidates) -> Result<()> {
         let Some(peer) = peer_id_value(s) else { return Ok(()) };
-        let body = json!({"peer_id": peer, "listen_port": listen_port, "local_endpoints": endpoints});
+        // Un servidor 2.0 ignora `firewall` y `nat_type`.
+        let body = c.body(peer);
         self.send(self.http.post(self.url("mesh/candidates")).json(&body).bearer_auth(s.access_token.expose()))
             .await
             .map(|_| ())
@@ -480,6 +517,25 @@ impl ControlPlane for HttpControlPlane {
     }
 }
 
+/// TLS para conexiones propias (relay en TCP 7773) con las mismas reglas que la API: huella
+/// fijada, certificados del sistema o, si el nodo lo pide explícitamente, sin verificar.
+pub fn tls_config(mode: &TlsMode) -> Result<rustls::ClientConfig> {
+    match mode {
+        TlsMode::Pinned { sha256 } => pinning::client_config(sha256),
+        TlsMode::Verify => {
+            let mut roots = rustls::RootCertStore::empty();
+            for cert in rustls_native_certs::load_native_certs().certs {
+                let _ = roots.add(cert);
+            }
+            rustls::ClientConfig::builder_with_provider(Arc::new(crypto_provider()))
+                .with_safe_default_protocol_versions()
+                .map_err(|e| Error::new(ErrorKind::Tls, e.to_string()))
+                .map(|b| b.with_root_certificates(roots).with_no_client_auth())
+        }
+        TlsMode::Insecure => pinning::insecure_config(),
+    }
+}
+
 /// Verificador TLS que acepta únicamente el certificado cuya huella SHA-256 coincide.
 mod pinning {
     use super::*;
@@ -504,7 +560,7 @@ mod pinning {
             _ocsp: &[u8],
             _now: UnixTime,
         ) -> std::result::Result<ServerCertVerified, rustls::Error> {
-            if Sha256::digest(end_entity.as_ref()).as_slice() == self.sha256.as_slice() {
+            if self.sha256.is_empty() || Sha256::digest(end_entity.as_ref()).as_slice() == self.sha256.as_slice() {
                 Ok(ServerCertVerified::assertion())
             } else {
                 Err(rustls::Error::General("CertNotPinned: la huella del certificado no coincide".into()))
@@ -534,11 +590,21 @@ mod pinning {
         }
     }
 
+    /// Modo «sin verificar» del nodo (pedido explícito, solo laboratorio): `sha256` vacío
+    /// significa aceptar cualquier certificado, como `danger_accept_invalid_certs` de la API.
+    pub fn insecure_config() -> Result<rustls::ClientConfig> {
+        build(Vec::new())
+    }
+
     pub fn client_config(sha256_hex: &str) -> Result<rustls::ClientConfig> {
         let sha256 = hex::decode(sha256_hex)
             .ok()
             .filter(|b| b.len() == 32)
             .ok_or_else(|| Error::new(ErrorKind::Profile, "Huella SHA-256 inválida."))?;
+        build(sha256)
+    }
+
+    fn build(sha256: Vec<u8>) -> Result<rustls::ClientConfig> {
         let provider = Arc::new(crypto_provider());
         let cfg = rustls::ClientConfig::builder_with_provider(provider.clone())
             .with_safe_default_protocol_versions()
@@ -594,6 +660,43 @@ mod tests {
         assert_eq!(ConfigFlags::from_json(&json!({"posture": {"status": null}})).processes, None);
         assert_eq!(ConfigFlags::from_json(&json!({"posture": {"processes": []}})).processes, Some(vec![]));
         assert!(!ConfigFlags::from_json(&json!({"session_expired": "yes"})).session_expired);
+    }
+
+    #[test]
+    fn settings_with_stun_and_relay() {
+        let st = ClientSettings::from_json(&json!({"client_retry_enabled": true, "stun_port": 3478, "relay_port": 7773,
+            "relay_peer": true, "server_version": "2.1.0"}));
+        assert_eq!((st.stun_port, st.relay_port, st.relay_peer), (Some(3478), Some(7773), true));
+        // STUN o relay apagados (null), o un servidor 2.0 que no los manda: sin nada.
+        let off = ClientSettings::from_json(&json!({"stun_port": null, "relay_port": null, "relay_peer": false}));
+        assert_eq!((off.stun_port, off.relay_port, off.relay_peer), (None, None, false));
+        assert_eq!(ClientSettings::from_json(&json!({"client_retry_enabled": true})), ClientSettings::default());
+        // Valores imposibles se descartan (el segundo puerto STUN es +1).
+        let bad = ClientSettings::from_json(&json!({"stun_port": 65535, "relay_port": 70000}));
+        assert_eq!((bad.stun_port, bad.relay_port), (None, None));
+    }
+
+    #[test]
+    fn candidates_carry_firewall_and_nat_type() {
+        let c = MeshCandidates {
+            listen_port: 51821,
+            local_endpoints: vec!["192.168.1.20:51821".into()],
+            firewall: true,
+            nat_type: crate::stun::NatType::Cone,
+        };
+        assert_eq!(
+            c.body(json!(12)),
+            json!({"peer_id": 12, "listen_port": 51821, "local_endpoints": ["192.168.1.20:51821"], "firewall": true, "nat_type": "cone"})
+        );
+    }
+
+    #[test]
+    fn relay_tls_follows_the_node_tls_mode() {
+        let cfg = tls_config(&TlsMode::Pinned { sha256: "ab".repeat(32) }).unwrap();
+        assert_eq!(cfg.crypto_provider().kx_groups[0].name(), rustls::NamedGroup::X25519MLKEM768);
+        assert!(tls_config(&TlsMode::Pinned { sha256: "corta".into() }).is_err());
+        assert!(tls_config(&TlsMode::Verify).is_ok());
+        assert!(tls_config(&TlsMode::Insecure).is_ok());
     }
 
     #[test]
@@ -799,7 +902,7 @@ pub mod demo {
         async fn report_status(&self, _s: &Session, _r: &StatusReport) -> Result<HeartbeatReply> {
             Ok(HeartbeatReply::default())
         }
-        async fn mesh_candidates(&self, _s: &Session, _p: u16, _e: &[String]) -> Result<()> {
+        async fn mesh_candidates(&self, _s: &Session, _c: &MeshCandidates) -> Result<()> {
             Ok(())
         }
         async fn mesh_plan(&self, _s: &Session) -> Result<MeshPlan> {
