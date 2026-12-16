@@ -10,19 +10,24 @@
 //! - [`secrets`]: contraseñas y tokens en el almacén seguro del sistema.
 //! - [`tunnel`]: backends que levantan el túnel en cada sistema operativo.
 //! - [`mesh`]: enlaces directos entre equipos (NetLoom 2.0) con el hub como respaldo.
+//! - [`stun`], [`relay`]: tipo de NAT y relay TLS cuando la red bloquea UDP.
+//! - [`firewall`]: reglas `inbound` del mesh aplicadas en el equipo.
 //! - [`controller`]: máquina de estados única que coordina todo en un solo hilo lógico.
 
 pub mod api;
 pub mod controller;
 pub mod error;
+pub mod firewall;
 pub mod mesh;
 pub mod posture;
 pub mod paths;
 pub mod profile;
+pub mod relay;
 pub mod routing;
 pub mod secret;
 pub mod secrets;
 pub mod store;
+pub mod stun;
 pub mod tunnel;
 pub mod version;
 pub mod wgconf;
